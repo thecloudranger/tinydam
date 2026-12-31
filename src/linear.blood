@@ -190,11 +190,95 @@ priv fn panel_rows_q8(l: Linear, x: [f32], jp: u64, init: [f32; 16], mut out: [f
     }
 }
 
+/// One row of x times four whole panels jp..jp + 4 (16 sums each, the same FMA chains as `panel_rows`, run side by
+/// side so the multiply-adds do not wait on each other). `q8`: sums of the codes from 0, then bias + sum * scale.
+priv fn row_panels4(l: Linear, x: [f32], jp: u64, mut out: [f32], q8: bool) {
+    let k = l.k
+    let w: [f32] = l.w
+    let z = std.simd.f32x4.splat(0.0f32)
+    let i = panel_init(l, jp)
+    let j = panel_init(l, jp + 1)
+    let g = panel_init(l, jp + 2)
+    let h = panel_init(l, jp + 3)
+    let a0 = if q8 { z } else { std.simd.f32x4.load_slice(i, 0) }
+    let a1 = if q8 { z } else { std.simd.f32x4.load_slice(i, 4) }
+    let a2 = if q8 { z } else { std.simd.f32x4.load_slice(i, 8) }
+    let a3 = if q8 { z } else { std.simd.f32x4.load_slice(i, 12) }
+    let b0 = if q8 { z } else { std.simd.f32x4.load_slice(j, 0) }
+    let b1 = if q8 { z } else { std.simd.f32x4.load_slice(j, 4) }
+    let b2 = if q8 { z } else { std.simd.f32x4.load_slice(j, 8) }
+    let b3 = if q8 { z } else { std.simd.f32x4.load_slice(j, 12) }
+    let c0 = if q8 { z } else { std.simd.f32x4.load_slice(g, 0) }
+    let c1 = if q8 { z } else { std.simd.f32x4.load_slice(g, 4) }
+    let c2 = if q8 { z } else { std.simd.f32x4.load_slice(g, 8) }
+    let c3 = if q8 { z } else { std.simd.f32x4.load_slice(g, 12) }
+    let d0 = if q8 { z } else { std.simd.f32x4.load_slice(h, 0) }
+    let d1 = if q8 { z } else { std.simd.f32x4.load_slice(h, 4) }
+    let d2 = if q8 { z } else { std.simd.f32x4.load_slice(h, 8) }
+    let d3 = if q8 { z } else { std.simd.f32x4.load_slice(h, 12) }
+    let pa = jp * k * NR
+    let pb = pa + k * NR
+    let pc = pb + k * NR
+    let pd = pc + k * NR
+    for p in 0..k {
+        let xv = std.simd.f32x4.splat(x[p])
+        let o = p * NR
+        a0 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pa + o), a0)
+        a1 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pa + o + 4), a1)
+        a2 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pa + o + 8), a2)
+        a3 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pa + o + 12), a3)
+        b0 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pb + o), b0)
+        b1 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pb + o + 4), b1)
+        b2 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pb + o + 8), b2)
+        b3 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pb + o + 12), b3)
+        c0 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pc + o), c0)
+        c1 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pc + o + 4), c1)
+        c2 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pc + o + 8), c2)
+        c3 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pc + o + 12), c3)
+        d0 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pd + o), d0)
+        d1 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pd + o + 4), d1)
+        d2 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pd + o + 8), d2)
+        d3 = std.simd.f32x4.fma(xv, std.simd.f32x4.load_slice(w, pd + o + 12), d3)
+    }
+    let j0 = jp * NR
+    if q8 {
+        let s: [f32] = l.s
+        a0 = std.simd.f32x4.fma(a0, std.simd.f32x4.load_slice(s, j0), std.simd.f32x4.load_slice(i, 0))
+        a1 = std.simd.f32x4.fma(a1, std.simd.f32x4.load_slice(s, j0 + 4), std.simd.f32x4.load_slice(i, 4))
+        a2 = std.simd.f32x4.fma(a2, std.simd.f32x4.load_slice(s, j0 + 8), std.simd.f32x4.load_slice(i, 8))
+        a3 = std.simd.f32x4.fma(a3, std.simd.f32x4.load_slice(s, j0 + 12), std.simd.f32x4.load_slice(i, 12))
+        b0 = std.simd.f32x4.fma(b0, std.simd.f32x4.load_slice(s, j0 + 16), std.simd.f32x4.load_slice(j, 0))
+        b1 = std.simd.f32x4.fma(b1, std.simd.f32x4.load_slice(s, j0 + 20), std.simd.f32x4.load_slice(j, 4))
+        b2 = std.simd.f32x4.fma(b2, std.simd.f32x4.load_slice(s, j0 + 24), std.simd.f32x4.load_slice(j, 8))
+        b3 = std.simd.f32x4.fma(b3, std.simd.f32x4.load_slice(s, j0 + 28), std.simd.f32x4.load_slice(j, 12))
+        c0 = std.simd.f32x4.fma(c0, std.simd.f32x4.load_slice(s, j0 + 32), std.simd.f32x4.load_slice(g, 0))
+        c1 = std.simd.f32x4.fma(c1, std.simd.f32x4.load_slice(s, j0 + 36), std.simd.f32x4.load_slice(g, 4))
+        c2 = std.simd.f32x4.fma(c2, std.simd.f32x4.load_slice(s, j0 + 40), std.simd.f32x4.load_slice(g, 8))
+        c3 = std.simd.f32x4.fma(c3, std.simd.f32x4.load_slice(s, j0 + 44), std.simd.f32x4.load_slice(g, 12))
+        d0 = std.simd.f32x4.fma(d0, std.simd.f32x4.load_slice(s, j0 + 48), std.simd.f32x4.load_slice(h, 0))
+        d1 = std.simd.f32x4.fma(d1, std.simd.f32x4.load_slice(s, j0 + 52), std.simd.f32x4.load_slice(h, 4))
+        d2 = std.simd.f32x4.fma(d2, std.simd.f32x4.load_slice(s, j0 + 56), std.simd.f32x4.load_slice(h, 8))
+        d3 = std.simd.f32x4.fma(d3, std.simd.f32x4.load_slice(s, j0 + 60), std.simd.f32x4.load_slice(h, 12))
+    }
+    put(a0, a1, a2, a3, mut out, j0, NR)
+    put(b0, b1, b2, b3, mut out, j0 + 16, NR)
+    put(c0, c1, c2, c3, mut out, j0 + 32, NR)
+    put(d0, d1, d2, d3, mut out, j0 + 48, NR)
+}
+
 /// Output panels jp0..jp1 of m rows of x into out (m x n).
 pub fn Linear.panels_into(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut out: [f32]) {
     let k = l.k
     let scratch: Vec<f32> = if l.quantf && m > 8 { Vec.filled(k * NR, 0.0f32) } else { [] }
-    for jp in jp0..jp1 {
+    // one row (the decoder's steps): four whole panels at a time
+    let start = jp0
+    if m == 1 {
+        while start + 4 <= jp1 && (start + 4) * NR <= l.n {
+            row_panels4(l, x, start, mut out, l.quantf)
+            start += 4
+        }
+    }
+    for jp in start..jp1 {
         let init = panel_init(l, jp)
         let j0 = jp * NR
         let cols = std.num.min(NR, l.n - j0)

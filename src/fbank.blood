@@ -113,13 +113,14 @@ priv fn fft_half(fb: Fbank, mut re: [f32; 256], mut im: [f32; 256]) {
     }
 }
 
-/// Frame `i` of `x` into out[o..o + 80] (fbank.rs `frame`, with `off` = 0).
-priv fn frame(fb: Fbank, x: [f32], i: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
-    let n: i64 = x.len().to_i64()
+/// Frame `i` of the audio whose samples from `off` on are `x` into out[o..o + 80] (fbank.rs `frame`): n = off +
+/// x.len() samples so far, mirrored past either end.
+priv fn frame(fb: Fbank, x: [f32], off: u64, i: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
+    let n: i64 = (off + x.len()).to_i64()
     let start: i64 = (i * SHIFT).to_i64() + (SHIFT / 2).to_i64() - (LEN / 2).to_i64()
     let w: [f32; 400] = [0.0f32; 400]
-    if start >= 0 && start.to_u64() + LEN <= x.len() {
-        let s0 = start.to_u64()
+    if start >= off.to_i64() && start.to_u64() + LEN <= off + x.len() {
+        let s0 = start.to_u64() - off
         for j in 0..LEN {
             w[j] = x[s0 + j]
         }
@@ -129,7 +130,7 @@ priv fn frame(fb: Fbank, x: [f32], i: u64, mut out: [f32], o: u64) needs { dam.n
             while s < 0 || s >= n {
                 s = if s < 0 { -s - 1 } else { 2 * n - 1 - s }
             }
-            w[j] = x[s.to_u64()]
+            w[j] = x[s.to_u64() - off]
         }
     }
     let sum = -0.0f32
@@ -194,16 +195,30 @@ priv fn frame(fb: Fbank, x: [f32], i: u64, mut out: [f32], o: u64) needs { dam.n
 pub fn Fbank.frames_at(fb: Fbank, x: [f32], lo: u64, hi: u64) -> Vec<f32> needs { dam.num.Libm } {
     let out: Vec<f32> = Vec.filled((hi - lo) * BINS, 0.0f32)
     for i in lo..hi {
-        frame(fb, x, i, mut out, (i - lo) * BINS)
+        frame(fb, x, 0, i, mut out, (i - lo) * BINS)
     }
     out
+}
+
+/// Frames lo..hi of the audio whose samples from `off` on are `x` (streaming: see `frame`).
+pub fn Fbank.frames_off(fb: Fbank, x: [f32], off: u64, lo: u64, hi: u64) -> Vec<f32> needs { dam.num.Libm } {
+    let out: Vec<f32> = Vec.filled((hi - lo) * BINS, 0.0f32)
+    for i in lo..hi {
+        frame(fb, x, off, i, mut out, (i - lo) * BINS)
+    }
+    out
+}
+
+/// Frames that only need samples already received (fbank.rs `num_ready`: frame i covers [160 i - 120, 160 i + 280)).
+pub fn num_ready(n: u64) -> u64 {
+    if n < 280 { 0 } else { (n - 280) / SHIFT + 1 }
 }
 
 /// Frames 0..t of `x` (t x 80).
 pub fn Fbank.frames(fb: Fbank, x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm } {
     let out: Vec<f32> = Vec.filled(t * BINS, 0.0f32)
     for i in 0..t {
-        frame(fb, x, i, mut out, i * BINS)
+        frame(fb, x, 0, i, mut out, i * BINS)
     }
     out
 }

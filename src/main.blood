@@ -46,7 +46,8 @@ priv fn open_gpu() -> bool needs { std.sys.Env, std.sys.Stdio, dam.gpu.Metal } {
         std.sys.Stdio.eprintln("tinydam: no usable Metal GPU ($r); use --cpu")
         return false
     }
-    if !dam.gencoder.kernels().all_found() {
+    let ks = dam.gencoder.kernels()
+    if !ks.all_found() {
         std.sys.Stdio.eprintln("tinydam: a Metal kernel is missing")
         return false
     }
@@ -135,7 +136,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         return 0
     }
     let cmd = if pos.is_empty() { "" } else { pos[0].clone() }
-    if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare") || lang.is_empty() {
+    if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare" || cmd == "stream-tokens" || cmd == "gpu-lanes") || lang.is_empty() {
         std.sys.Stdio.eprintln(usage())
         return 2
     }
@@ -145,7 +146,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t0 = std.perf.now_ns()
     let mb = std.sys.Fs.read(pos[1])?
-    let cmb = if cmd == "compare" { mb.clone() } else { [] }
+    let cmb = if cmd == "compare" || cmd == "stream-tokens" { mb.clone() } else { [] }
     let loaded = try {
         if use_gpu { dam.asr.load_gpu(move mb)? } else { dam.asr.load(move mb)? }
     } catch {
@@ -165,6 +166,36 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     if audio.is_empty() {
         return 1
     }
+    if cmd == "stream-tokens" {
+        let sm = dam.asr.load(move cmb) catch {
+            dam.tzf.BadModel { what } => {
+                std.sys.Stdio.eprintln("tinydam: $what")
+                return 1
+            }
+        }
+        let s = sm.stream(k)
+        let at: u64 = 0
+        let b = std.bytes.Bytes.new()
+        while at < audio.len() {
+            let e = std.num.min(at + 5120, audio.len())
+            for t in sm.accept(mut s, audio[at..e]) {
+                b.push_str("${t.id}@${t.frame}\n")
+            }
+            at = e
+        }
+        for t in sm.stream_finish(mut s) {
+            b.push_str("${t.id}@${t.frame}\n")
+        }
+        std.sys.Stdio.write_out(b.view_of())?
+        return 0
+    }
+    if cmd == "gpu-lanes" {
+        for k in [1u64, 2, 4, 8] {
+            let (a, b) = model.bench_lanes(audio, k, k)
+            std.sys.Stdio.write_out("$k pieces: one after another $a ms, side by side $b ms\n")?
+        }
+        return 0
+    }
     if cmd == "compare" {
         let cm = dam.asr.load(move cmb) catch {
             dam.tzf.BadModel { what } => {
@@ -178,7 +209,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t1 = std.perf.now_ns()
     let tm = dam.asr.Times.new()
-    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none() }
+    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none(), start: std.num.parse_u64(std.sys.Env.var("TINYDAM_START") ?? "0") ?? 0, trace: std.sys.Env.var("TINYDAM_TRACE").is_some(), chains: std.num.parse_u64(std.sys.Env.var("TINYDAM_CHAINS") ?? "0") ?? 0 }
     if fixed {
         if format != "text" {
             std.sys.Stdio.eprintln("tinydam: word times need the VAD cuts (drop --fixed)")
@@ -202,7 +233,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.eprintln("  fbank ${ms(tm.fbank)} ms, waiting for the GPU ${ms(tm.encode_wait)} ms (GPU busy $gms ms), read back ${ms(tm.readback)} ms, decode ${ms(tm.decode)} ms, ${tm.batches} batches")
         }
         if !fixed {
-            std.sys.Stdio.eprintln("  vad ${ms(tm.vad)} ms, ${tm.pieces} pieces")
+            std.sys.Stdio.eprintln("  vad ${ms(tm.vad)} ms, recording the GPU work ${ms(tm.record)} ms, ${tm.pieces} pieces; ${model.decoder.sizes(k)}")
         }
     }
     dam.gpu.Metal.report()

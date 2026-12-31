@@ -35,6 +35,8 @@ pub struct State {
     c: Vec<f32>
     lang: u64
     run: u64
+    /// frames of the next chunk already jumped over (streaming)
+    skip: u64
 }
 
 /// A recognized token: vocabulary id and output frame (40 ms).
@@ -203,7 +205,7 @@ pub fn Decoder.start(dc: Decoder, lang: u64) -> State {
     let c: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
     lstm_step(dc, emb_row(dc, 0), mut h, mut c)
     let out = decoder_out(dc, ctx, h, lang)
-    State { ctx, out, h, c, lang, run: 0 }
+    State { ctx, out, h, c, lang, run: 0, skip: 0 }
 }
 
 /// Emit `id`: extend the history, step the LSTM, recompute the output (model.rs `advance`).
@@ -265,4 +267,47 @@ pub fn Decoder.greedy_ep(dc: Decoder, ep: [f32], t: u64, lang: u64) -> Vec<Token
         i += d
     }
     toks
+}
+
+/// TDT greedy over the next `t` encoder frames of a stream (model.rs `greedy_tdt` with a running `Decoding`): the
+/// state goes on from chunk to chunk, frames numbered from `frame0`.
+pub fn Decoder.greedy_stream(dc: Decoder, mut st: State, enc: [f32], t: u64, lang: u64, frame0: u64) -> Vec<Token> {
+    let ep = dc.j_enc.apply(enc, t)
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let toks: Vec<Token> = []
+    let h: Vec<f32> = Vec.filled(jd, 0.0f32)
+    let i = st.skip
+    while i < t {
+        for c in 0..jd {
+            h[c] = dam.num.tanh(ep[i * jd + c] + st.out[c])
+        }
+        let logit = out.apply(h, 1)
+        let dl = dc.dur.apply(h, 1)
+        let best = argmax(logit, 0)
+        let id = ids[best]
+        let d: u64 = 0
+        if id == 0 {
+            d = argmax(dl, 1)
+            st.run = 0
+        } else {
+            d = argmax(dl, 0)
+            toks.push(Token { id, frame: frame0 + i })
+            advance(dc, mut st, id)
+            st.run = if d == 0 { st.run + 1 } else { 0 }
+            if st.run >= TDT_MAX_SYM {
+                d = 1
+                st.run = 0
+            }
+        }
+        i += d
+    }
+    st.skip = i - t
+    toks
+}
+
+/// Sizes, for TINYDAM_TIMES: joiner dim, language rows, LSTM hidden, decoder dim, context.
+pub fn Decoder.sizes(dc: Decoder, lang: u64) -> str {
+    "joiner ${dc.j_enc.n}, output rows ${dc.j_out[lang].n}, lstm ${dc.hidden}, decoder ${dc.dec_dim}, context ${dc.context}"
 }

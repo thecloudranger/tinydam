@@ -400,16 +400,31 @@ priv fn nonlin_add(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) {
 
 /// x += Conv(x), full context (model.rs `Conv::add_to` without cache).
 priv fn conv_add(cv: Conv, mut x: Vec<f32>, t: u64) {
+    let none: Vec<f32> = []
+    conv_add_c(cv, mut x, t, mut none)
+}
+
+/// x += Conv(x) (model.rs `Conv::add_to`). `cache`: the last kernel/2 rows of gated input before this chunk
+/// (streaming), updated; empty: zeros (full context), left empty.
+priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
     let d = cv.dim
     let k = cv.kernel
     let lp = k / 2
     let half = lp + 1
     let z = cv.inp.apply(x, t)
-    // the causal part reads lp rows of zeros, then the gated input
+    // the causal part reads lp rows of zeros (or the cache), then the gated input
     let pad: Vec<f32> = Vec.filled((lp + t) * d, 0.0f32)
+    for i in 0..cache.len() {
+        pad[i] = cache[i]
+    }
     for i in 0..t {
         for c in 0..d {
             pad[(lp + i) * d + c] = z[i * 2 * d + c] * dam.num.sigmoid(z[i * 2 * d + d + c])
+        }
+    }
+    if !cache.is_empty() {
+        for i in 0..lp * d {
+            cache[i] = pad[t * d + i]
         }
     }
     let g0 = lp * d
@@ -662,7 +677,12 @@ pub fn Encoder.encode(enc: Encoder, feats: [f32], t: u64, lang: u64) -> (Vec<f32
         stack_forward(st, mut cur, tc, enc.pos_dim)
         outs.push(cur.clone())
     }
-    // the last stack, then the extra channels of earlier, wider stacks
+    combine_out(enc, outs, tc)
+}
+
+/// The encoder output from each stack's output: the last stack, then the extra channels of earlier, wider stacks,
+/// downsampled to 25 Hz.
+priv fn combine_out(enc: Encoder, outs: Vec<Vec<f32>>, tc: u64) -> (Vec<f32>, u64) {
     let last = enc.stacks.len() - 1
     let ps: Vec<u64> = [last]
     let pa: Vec<u64> = [0]
@@ -692,4 +712,251 @@ pub fn Encoder.encode(enc: Encoder, feats: [f32], t: u64, lang: u64) -> (Vec<f32
         }
     }
     downsample(full, tc, od, enc.out_down)
+}
+
+// ------------------------------------------------------------------------------------------- streaming
+
+/// Streaming state of one layer (model.rs `LayerState`): the left context's attention keys, self-attention values
+/// and nonlinear-attention input, and each convolution's last kernel/2 rows of gated input.
+pub struct LayerState {
+    key: Vec<f32>
+    nonlin: Vec<f32>
+    val1: Vec<f32>
+    val2: Vec<f32>
+    conv1: Vec<f32>
+    conv2: Vec<f32>
+}
+
+/// The start state of a stream with `left` frames (50 Hz) of left context: zeros (model.rs `Stream::new`).
+pub fn Encoder.stream_states(enc: Encoder, left: u64) -> Vec<Vec<LayerState>> {
+    let all: Vec<Vec<LayerState>> = []
+    for st in enc.stacks {
+        let l = left / st.ds
+        let d = st.dim
+        let l0 = st.layers[0]
+        let one: Vec<LayerState> = []
+        for _ in 0..st.layers.len() {
+            one.push(LayerState {
+                key: Vec.filled(l * l0.attn.heads * l0.attn.qd, 0.0f32),
+                nonlin: Vec.filled(l * l0.nonlin.hid, 0.0f32),
+                val1: Vec.filled(l * l0.sa1.inp.n, 0.0f32),
+                val2: Vec.filled(l * l0.sa2.inp.n, 0.0f32),
+                conv1: Vec.filled((l0.conv1.kernel / 2) * d, 0.0f32),
+                conv2: Vec.filled((l0.conv2.kernel / 2) * d, 0.0f32),
+            })
+        }
+        all.push(one)
+    }
+    all
+}
+
+/// cat(cache, new); the last cache.len() values of it become the cache (model.rs `cat_cache`).
+priv fn cat_cache(mut cache: Vec<f32>, move new: Vec<f32>) -> Vec<f32> {
+    let keep = cache.len()
+    let all: Vec<f32> = Vec.with_capacity(keep + new.len())
+    for v in cache {
+        all.push(v)
+    }
+    for v in new {
+        all.push(v)
+    }
+    let o = all.len() - keep
+    for i in 0..keep {
+        cache[i] = all[o + i]
+    }
+    all
+}
+
+/// Attention weights heads x t x (left + t) with cached keys (model.rs `AttnWeights::apply`); `masked`: key slots
+/// to ignore (left + t); `pe`: encodings of relative positions -(left + t - 1) ..= t - 1.
+priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, left: u64, masked: [bool], pe: [f32]) -> Vec<f32> {
+    let h = a.heads
+    let qd = a.qd
+    let pd = a.pd
+    let y = a.in_proj.apply(x, t)
+    let w = a.in_proj.n
+    let qdim = h * qd
+    let kn: Vec<f32> = Vec.filled(t * qdim, 0.0f32)
+    for i in 0..t {
+        for c in 0..qdim {
+            kn[i * qdim + c] = y[i * w + qdim + c]
+        }
+    }
+    let k = cat_cache(mut keys, move kn)
+    let tk = left + t
+    let np = left + 2 * t - 1
+    let p = a.pos.apply(pe, np)
+    let out: Vec<f32> = Vec.filled(h * t * tk, 0.0f32)
+    let qh: Vec<f32> = Vec.filled(t * qd, 0.0f32)
+    for hh in 0..h {
+        for i in 0..t {
+            for c in 0..qd {
+                qh[i * qd + c] = y[i * w + hh * qd + c]
+            }
+        }
+        let sc = dam.linear.gemm_nt(qh, t, qd, k, tk, qdim, hh * qd)
+        for i in 0..t {
+            let n0 = t - 1 - i
+            for c in 0..pd {
+                let pq = y[i * w + 2 * qdim + hh * pd + c]
+                for j in 0..tk {
+                    sc[i * tk + j] = sc[i * tk + j] + pq * p[(n0 + j) * h * pd + hh * pd + c]
+                }
+            }
+            for j in 0..tk {
+                if masked[j] {
+                    sc[i * tk + j] = -1000.0f32
+                }
+            }
+            dam.num.softmax(mut sc, i * tk, (i + 1) * tk)
+        }
+        let ob = hh * t * tk
+        for i in 0..t * tk {
+            out[ob + i] = sc[i]
+        }
+    }
+    out
+}
+
+priv fn sa_add_c(sa: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) {
+    let v = cat_cache(mut cache, sa.inp.apply(x, t))
+    let d = sa.inp.n / sa.heads
+    let o = weighted(wts, sa.heads, t, tk, v, d)
+    let y = sa.out.apply(o, t)
+    add_into(mut x, y)
+}
+
+priv fn nonlin_add_c(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) {
+    let hid = na.hid
+    let z = na.inp.apply(x, t)
+    let xs: Vec<f32> = Vec.filled(t * hid, 0.0f32)
+    for i in 0..t {
+        for c in 0..hid {
+            xs[i * hid + c] = z[i * 3 * hid + hid + c] * dam.num.tanh(z[i * 3 * hid + c])
+        }
+    }
+    let all = cat_cache(mut cache, move xs)
+    let o = weighted(wts[0..t * tk], 1, t, tk, all, hid)
+    for i in 0..t {
+        for c in 0..hid {
+            o[i * hid + c] = o[i * hid + c] * z[i * 3 * hid + 2 * hid + c]
+        }
+    }
+    let y = na.out.apply(o, t)
+    add_into(mut x, y)
+}
+
+priv fn layer_forward_c(l: Layer, mut x: Vec<f32>, t: u64, mut st: LayerState, left: u64, masked: [bool], pe: [f32]) {
+    let orig = x.clone()
+    let tk = left + t
+    let w = attn_weights_c(l.attn, x, t, mut st.key, left, masked, pe)
+    ff_add(l.ff1, mut x, t)
+    nonlin_add_c(l.nonlin, mut x, t, w, tk, mut st.nonlin)
+    sa_add_c(l.sa1, mut x, t, w, tk, mut st.val1)
+    conv_add_c(l.conv1, mut x, t, mut st.conv1)
+    ff_add(l.ff2, mut x, t)
+    bypass(orig, mut x, l.bypass_mid)
+    sa_add_c(l.sa2, mut x, t, w, tk, mut st.val2)
+    conv_add_c(l.conv2, mut x, t, mut st.conv2)
+    ff_add(l.ff3, mut x, t)
+    norm_apply(l.norm, mut x, t)
+    bypass(orig, mut x, l.bypass)
+}
+
+priv fn run_layers_c(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left: u64, masked: [bool], pos_dim: u64) needs { dam.num.Libm } {
+    let np = left + 2 * t - 1
+    let pe: Vec<f32> = Vec.filled(np * pos_dim, 0.0f32)
+    for i in 0..np {
+        rel_pe(i.to_f32() - (left + t - 1).to_f32(), pos_dim, mut pe, i * pos_dim)
+    }
+    for q in 0..layers.len() {
+        layer_forward_c(layers[q], mut x, t, mut sts[q], left, masked, pe)
+    }
+}
+
+/// One stack over a chunk (model.rs `Stack::forward` with states). `masked_full`: left-context slots at 50 Hz that
+/// hold no audio yet.
+priv fn stack_forward_c(st: Stack, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left_full: u64, masked_full: [bool], pos_dim: u64) needs { dam.num.Libm } {
+    let left = left_full / st.ds
+    let masked: Vec<bool> = []
+    for j in 0..left {
+        masked.push(if j * st.ds < masked_full.len() { masked_full[j * st.ds] } else { false })
+    }
+    if st.ds == 1 {
+        for _ in 0..t {
+            masked.push(false)
+        }
+        run_layers_c(st.layers, mut x, t, mut sts, left, masked, pos_dim)
+        return
+    }
+    let d = st.dim
+    let (y, dt) = downsample(x, t, d, st.down)
+    for _ in 0..dt {
+        masked.push(false)
+    }
+    run_layers_c(st.layers, mut y, dt, mut sts, left, masked, pos_dim)
+    let up: Vec<f32> = Vec.filled(t * d, 0.0f32)
+    for i in 0..t {
+        let s = (i / st.ds) * d
+        for c in 0..d {
+            up[i * d + c] = y[s + c]
+        }
+    }
+    bypass(x, mut up, st.combine)
+    x = up
+}
+
+/// The encoder output (te frames at 25 Hz) of one streaming chunk: `feats` the chunk's window of 2 chunk + 13
+/// feature frames; `rows` the front end's last 3 rows of the chunk before (3 x 19 x 128, updated); `processed` the
+/// 50 Hz frames through the encoder before this chunk (model.rs `Stream::chunk` and `Model::encode` with states).
+pub fn Encoder.encode_chunk(enc: Encoder, feats: [f32], win: u64, mut rows: Vec<f32>, mut sts: Vec<Vec<LayerState>>, left: u64, processed: u64, lang: u64) -> (Vec<f32>, u64) needs { dam.num.Libm } {
+    let e = enc.embed
+    let (x, tc) = convs(e, feats, win, 0)
+    let row = FW * C3
+    let all: Vec<f32> = Vec.with_capacity(rows.len() + x.len())
+    for v in rows {
+        all.push(v)
+    }
+    for v in x {
+        all.push(v)
+    }
+    let t = tc - 3
+    // cache (3 rows) + the new rows: the 7x7 time context comes from the window itself
+    let y = convnext(e, all, tc + 3)
+    for i in 0..3 * row {
+        rows[i] = all[t * row + i]
+    }
+    let z = e.out.apply(y, t)
+    norm_apply(e.norm, mut z, t)
+    let lv = enc.lang_vec[lang]
+    let d0 = enc.d0
+    for i in 0..t {
+        for c in 0..d0 {
+            z[i * d0 + c] = z[i * d0 + c] + lv[c]
+        }
+    }
+    let masked: Vec<bool> = []
+    for j in 0..left {
+        masked.push(j + processed < left)
+    }
+    let outs: Vec<Vec<f32>> = []
+    let cur = z
+    let cd = d0
+    for s in 0..enc.stacks.len() {
+        let st = enc.stacks[s]
+        if st.dim != cd {
+            let w: Vec<f32> = Vec.filled(t * st.dim, 0.0f32)
+            let m = std.num.min(st.dim, cd)
+            for i in 0..t {
+                for c in 0..m {
+                    w[i * st.dim + c] = cur[i * cd + c]
+                }
+            }
+            cur = w
+            cd = st.dim
+        }
+        stack_forward_c(st, mut cur, t, mut sts[s], left, masked, enc.pos_dim)
+        outs.push(cur.clone())
+    }
+    combine_out(enc, outs, t)
 }

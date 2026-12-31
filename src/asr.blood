@@ -17,6 +17,11 @@ pub struct Model {
     /// speech from a VAD probability over `vad_on` until one at or under `vad_off` (model.rs `vad_thresholds`)
     vad_on: f32
     vad_off: f32
+    /// streaming: chunk (frames at 50 Hz) and left context (model.rs `chunk`, `left`)
+    chunk: u64
+    left: u64
+    /// the GPU's kernels, looked up once (with the GPU encoder)
+    ks: Vec<dam.gencoder.Ks>
 }
 
 pub struct BadLang {
@@ -56,23 +61,34 @@ priv fn parse(move bytes: Vec<u8>) -> dam.tzf.Tzf fails { dam.tzf.BadModel } {
 }
 
 /// The model for the CPU path.
-pub fn load(move bytes: Vec<u8>) -> Model fails { dam.tzf.BadModel } {
-    let z = parse(move bytes)?
-    let encoder = dam.encoder.load(z)?
-    let decoder = dam.decoder.load(z)?
-    let langs = dam.text.langs(z)?
-    let (vad_on, vad_off) = vad_thresholds(z)?
-    Model { cpu: [encoder], gpu: [], decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off }
+pub fn load(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    load_with(move bytes, true, false)?
 }
 
 /// The model with its encoder on the GPU.
 pub fn load_gpu(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    load_with(move bytes, false, true)?
+}
+
+/// The model with the encoder on the CPU (`cpu`: the streaming pass needs it), on the GPU, or both.
+pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
     let z = parse(move bytes)?
-    let encoder = dam.gencoder.load(z)?
+    let ce: Vec<dam.encoder.Encoder> = []
+    if cpu {
+        ce.push(dam.encoder.load(z)?)
+    }
+    let ge: Vec<dam.gencoder.GEncoder> = []
+    let ks: Vec<dam.gencoder.Ks> = []
+    if gpu {
+        ge.push(dam.gencoder.load(z)?)
+        ks.push(dam.gencoder.kernels())
+    }
     let decoder = dam.decoder.load(z)?
     let langs = dam.text.langs(z)?
     let (vad_on, vad_off) = vad_thresholds(z)?
-    Model { cpu: [], gpu: [encoder], decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off }
+    let left = z.setting("left_context", 0, 1024)?
+    let chunk = z.setting("chunk", 1, 512)?
+    Model { cpu: ce, gpu: ge, decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off, chunk, left, ks }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -172,10 +188,12 @@ pub struct Times {
     batches: u64
     vad: u64
     pieces: u64
+    /// recording the GPU's work
+    record: u64
 }
 
 pub fn Times.new() -> Times {
-    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0, vad: 0, pieces: 0 }
+    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0, vad: 0, pieces: 0, record: 0 }
 }
 
 /// Fbank features of pieces a..b (each `len` samples, t frames) into buffer `fe`, in parallel.
@@ -199,6 +217,10 @@ pub struct GpuOpts {
     mma: bool
     /// fragments straight from device memory (else through threadgroup tiles)
     direct: bool
+    /// file mode, for experiments: start the cutting at this frame, print each piece's state, chains (0: by length)
+    start: u64
+    trace: bool
+    chains: u64
 }
 
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
@@ -210,7 +232,7 @@ pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, opts: GpuOpts, mu
     }
     let e = m.gpu[0]
     let dc = m.decoder
-    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    let r = dam.gencoder.Run.new(m.ks[0])
     r.mma = opts.mma
     r.direct = opts.direct
     let batch = opts.batch
@@ -308,7 +330,7 @@ pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64
     let len = std.num.min(PIECE, audio.len())
     let (feats, t) = features(audio[0..len])
     let (want, _) = ce.encode(feats, t, lang)
-    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    let r = dam.gencoder.Run.new(m.ks[0])
     let fb = dam.gpu.from(feats)
     let (ep, enc, _) = e.encode(mut r, fb, 1, t, lang)
     dam.gpu.Metal.commit()
@@ -386,9 +408,98 @@ priv fn Model.gpu_tokens(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64,
     toks
 }
 
-/// The words of a recording in TinyASR's file mode (dam.file): Silero VAD flags, pieces cut at pauses, each one
-/// decoded in turn (the encoder on the GPU unless `gpu` is false).
-pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+/// Most chains of pieces cut side by side (one GPU lane each).
+const CHAINS: u64 = 8
+/// Frames of audio per chain (60 s): shorter recordings get fewer.
+const CHAIN_FRAMES: u64 = 1500
+
+/// A chain of pieces: the cutting from one start, one piece at a time, while no other chain has been there.
+priv struct Chain {
+    open0: u64
+    ctx: u64
+    live: bool
+    /// a piece on the GPU (or decoded, waiting for its next state)
+    busy: bool
+    plan: dam.file.Plan
+    map: Vec<u64>
+    ep: dam.gpu.Buf
+    enc: dam.gpu.Buf
+    fb: dam.gpu.Buf
+    te: u64
+    epv: Vec<f32>
+}
+
+/// The memo key of a piece's start: frame and left context (0, 1 s or 4 s).
+priv fn state_key(open0: u64, ctx: u64) -> u64 {
+    open0 * 4 + (if ctx == 0 { 0 } else if ctx <= 25 { 1 } else { 2 })
+}
+
+/// Start chain c's next piece on the GPU (lane c), if no chain has had it yet; else the chain stops.
+priv fn Model.launch(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, vf: [bool], x: [f32], lang: u64, mut seen: Set<u64>, mut tm: Times) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if !ch.live || ch.busy {
+        return
+    }
+    let .Some(p) = dam.file.plan(vf, ch.open0, ch.ctx) else {
+        ch.live = false
+        return
+    }
+    let k = state_key(ch.open0, ch.ctx)
+    if seen.contains(k) {
+        ch.live = false
+        return
+    }
+    seen.insert(k)
+    let s0 = std.perf.now_ns()
+    let map = dam.file.kept(vf, p.a, p.b)
+    let xa = dam.file.audio_of(x, map)
+    let t = dam.fbank.num_frames(xa.len())
+    ch.plan = p
+    ch.map = map
+    ch.busy = true
+    ch.te = 0
+    if t < 16 {
+        return
+    }
+    let feats = features_par(xa, t)
+    let fb = r.take(t * dam.fbank.BINS)
+    fb.put(0, feats)
+    tm.fbank += std.perf.now_ns() - s0
+    dam.gpu.Metal.lane(c.to_i32())
+    let s1 = std.perf.now_ns()
+    let (ep, enc, te) = m.gpu[0].encode(mut r, fb, 1, t, lang)
+    dam.gpu.Metal.commit()
+    tm.record += std.perf.now_ns() - s1
+    dam.gpu.Metal.lane(0)
+    ch.ep = ep
+    ch.enc = enc
+    ch.fb = fb
+    ch.te = te
+}
+
+/// Wait for chain c's piece on the GPU and read its encoder projection back.
+priv fn Model.collect(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, mut tm: Times) needs { dam.gpu.Metal } {
+    if !ch.busy || ch.te == 0 {
+        return
+    }
+    dam.gpu.Metal.lane(c.to_i32())
+    tm.gpu = tm.gpu + dam.gpu.Metal.wait()
+    dam.gpu.Metal.lane(0)
+    ch.epv = ch.ep.get(0, ch.te * m.gpu[0].joiner_dim())
+    r.done(ch.ep)
+    r.done(ch.enc)
+    r.done(ch.fb)
+    r.trim_pe()
+}
+
+/// The words of a recording in TinyASR's file mode (dam.file): Silero VAD flags, pieces cut at pauses.
+///
+/// A piece cut at 20 s starts the next one where its words say, so the pieces of one cutting come one after another.
+/// To keep the GPU and the CPU busy, several cuttings run side by side: the true one from the start, and others
+/// from frames spread over the recording; a cutting that reaches a piece start another one has had stops there
+/// (cuttings from different starts meet within a few pieces). Every piece decoded is kept by its start; the words
+/// come from walking the true cutting through them, so they are the same as one cutting alone. Half the chains
+/// are on the GPU while the CPU decodes the other half.
+pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
     let s0 = std.perf.now_ns()
     let vf = vad.flags(audio, m.vad_on, m.vad_off)
     tm.vad += std.perf.now_ns() - s0
@@ -398,26 +509,157 @@ pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad
     for i in 0..audio.len() {
         x[i] = audio[i]
     }
-    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
-    r.mma = opts.mma
-    r.direct = opts.direct
     let li = m.langs[lang]
+    let memo: Map<u64, Vec<dam.decoder.Token>> = Map.new()
+    let nch = std.num.clamp(nf / CHAIN_FRAMES, 1, CHAINS)
+    if opts.chains > 0 {
+        nch = std.num.min(opts.chains, CHAINS)
+    }
+    let chains: Vec<Chain> = []
+    let runs: Vec<dam.gencoder.Run> = []
+    let zb = dam.gpu.Buf { h: 0, n: 0 }
+    let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+    for c in 0..nch {
+        // a chain from the first silent frame at or after its share of the recording
+        let g = c * nf / nch
+        while c > 0 && g < nf && vf[g] {
+            g += 1
+        }
+        if c == 0 {
+            g = opts.start
+        }
+        chains.push(Chain { open0: g, ctx: 0, live: g < nf, busy: false, plan: p0, map: [], ep: zb, enc: zb, fb: zb, te: 0, epv: [] })
+        let r = dam.gencoder.Run.new(if gpu { m.ks[0] } else { dam.gencoder.no_kernels() })
+        r.mma = opts.mma
+        r.direct = opts.direct
+        runs.push(r)
+    }
+    let seen: Set<u64> = Set.new()
+    let dc = m.decoder
+    let group: u64 = 0
+    let ngroups: u64 = if nch > 1 { 2 } else { 1 }
+    let idle: u64 = 0
+    while idle < ngroups {
+        // this group's pieces to the GPU (or, on the CPU, encoded and decoded on the pool)
+        let mine: Vec<u64> = []
+        for c in 0..nch {
+            if c % ngroups == group {
+                mine.push(c)
+            }
+        }
+        let done: Vec<u64> = []
+        if gpu {
+            for c in mine {
+                m.launch(mut chains[c], c, mut runs[c], vf, x, lang, mut seen, mut tm)
+            }
+            // the other group's pieces, read back last time, decoded on the pool meanwhile
+            let other: Vec<u64> = []
+            for c in 0..nch {
+                if c % ngroups != group && chains[c].busy {
+                    other.push(c)
+                }
+            }
+            let s1 = std.perf.now_ns()
+            let jd = m.gpu[0].joiner_dim()
+            let toks = std.tasks.par_map(other, { c => dc.greedy_ep(chains[c].epv, chains[c].epv.len() / jd, lang) })
+            tm.decode += std.perf.now_ns() - s1
+            for q in 0..other.len() {
+                let c = other[q]
+                memo.insert(state_key(chains[c].open0, chains[c].ctx), dam.file.remap(toks[q], chains[c].map))
+                done.push(c)
+            }
+            let s2 = std.perf.now_ns()
+            for c in mine {
+                m.collect(mut chains[c], c, mut runs[c], mut tm)
+            }
+            tm.encode_wait += std.perf.now_ns() - s2
+            if ngroups == 1 {
+                // one chain: decode it now
+                let s3 = std.perf.now_ns()
+                for c in mine {
+                    if chains[c].busy {
+                        let tk = dc.greedy_ep(chains[c].epv, chains[c].epv.len() / jd, lang)
+                        memo.insert(state_key(chains[c].open0, chains[c].ctx), dam.file.remap(tk, chains[c].map))
+                        done.push(c)
+                    }
+                }
+                tm.decode += std.perf.now_ns() - s3
+            }
+        } else {
+            let ready: Vec<u64> = []
+            for c in mine {
+                let .Some(p) = dam.file.plan(vf, chains[c].open0, chains[c].ctx) else {
+                    chains[c].live = false
+                    continue
+                }
+                let k = state_key(chains[c].open0, chains[c].ctx)
+                if !chains[c].live || seen.contains(k) {
+                    chains[c].live = false
+                    continue
+                }
+                seen.insert(k)
+                chains[c].plan = p
+                chains[c].map = dam.file.kept(vf, p.a, p.b)
+                chains[c].busy = true
+                ready.push(c)
+            }
+            let toks = std.tasks.par_map(ready, { c => m.piece_tokens(dam.file.audio_of(x, chains[c].map), lang) })
+            for q in 0..ready.len() {
+                let c = ready[q]
+                memo.insert(state_key(chains[c].open0, chains[c].ctx), dam.file.remap(toks[q], chains[c].map))
+                done.push(c)
+            }
+        }
+        // decoded chains move on
+        for c in done {
+            let k = state_key(chains[c].open0, chains[c].ctx)
+            let tk = memo.lookup(k) ?? []
+            let (o, cx) = dam.file.next_state(chains[c].plan, tk, m.pieces, li)
+            if opts.trace {
+                std.sys.Stdio.eprintln("chain $c: ${chains[c].open0} ${chains[c].ctx} -> $o $cx")
+            }
+            chains[c].open0 = o
+            chains[c].ctx = cx
+            chains[c].busy = false
+            tm.batches += 1
+        }
+        let any = false
+        for c in 0..nch {
+            if chains[c].live || chains[c].busy {
+                any = true
+            }
+        }
+        idle = if any { 0 } else { idle + 1 }
+        group = (group + 1) % ngroups
+    }
+    for r in runs {
+        r.close()
+    }
+    // the true cutting, through the pieces decoded
     let st = dam.file.State.new()
+    st.open0 = opts.start
     let out: Vec<dam.file.Word> = []
+    let r0 = dam.gencoder.Run.new(if gpu { m.ks[0] } else { dam.gencoder.no_kernels() })
     while true {
         let .Some(p) = dam.file.plan(vf, st.open0, st.ctx) else {
             break
         }
-        let map = dam.file.kept(vf, p.a, p.b)
-        let xa = dam.file.audio_of(x, map)
-        let toks = if gpu { m.gpu_tokens(mut r, xa, lang, mut tm) } else { m.piece_tokens(xa, lang) }
-        let ws = dam.file.finish(mut st, p, dam.file.remap(toks, map), m.pieces, li, vf)
+        let k = state_key(st.open0, st.ctx)
+        let toks: Vec<dam.decoder.Token> = memo.lookup(k) ?? []
+        if !memo.contains(k) {
+            // not decoded by any chain (cannot happen: the true chain runs to the end unless another took over)
+            let map = dam.file.kept(vf, p.a, p.b)
+            let xa = dam.file.audio_of(x, map)
+            let tk = if gpu { m.gpu_tokens(mut r0, xa, lang, mut tm) } else { m.piece_tokens(xa, lang) }
+            toks = dam.file.remap(tk, map)
+        }
+        let ws = dam.file.finish(mut st, p, toks, m.pieces, li, vf)
         for w in move ws {
             out.push(w)
         }
         tm.pieces += 1
     }
-    r.close()
+    r0.close()
     out
 }
 
@@ -428,4 +670,87 @@ pub fn words_text(ws: [dam.file.Word]) -> str {
         all.push(w.text.clone())
     }
     std.text.join(all, " ")
+}
+
+/// A streaming pass in language `lang` (needs the CPU encoder).
+pub fn Model.stream(m: Model, lang: u64) -> dam.stream.Stream needs { dam.num.Libm } {
+    dam.stream.new(m.cpu[0], m.decoder, lang, m.chunk, m.left)
+}
+
+pub fn Model.accept(m: Model, mut s: dam.stream.Stream, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+    s.accept(m.cpu[0], m.decoder, x)
+}
+
+pub fn Model.stream_finish(m: Model, mut s: dam.stream.Stream) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+    s.finish(m.cpu[0], m.decoder)
+}
+
+/// Wall time (ms) of encoding `k` pieces of 15 s one after another, then side by side on `k` lanes (gpu-lanes).
+pub fn Model.bench_lanes(m: Model, audio: [f32], lang: u64, k: u64) -> (u64, u64) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+    let e = m.gpu[0]
+    let len: u64 = 240_000 + 6400
+    let t = dam.fbank.num_frames(len)
+    let runs: Vec<dam.gencoder.Run> = []
+    let fbs: Vec<dam.gpu.Buf> = []
+    for q in 0..k {
+        let r = dam.gencoder.Run.new(m.ks[0])
+        let off = std.num.min(q * len, audio.len() - len)
+        let fb = r.take(t * dam.fbank.BINS)
+        fb.put(0, features_par(audio[off..off + len], t))
+        runs.push(r)
+        fbs.push(fb)
+    }
+    // warm up every run's buffers
+    for q in 0..k {
+        let (ep, enc, _) = e.encode(mut runs[q], fbs[q], 1, t, lang)
+        dam.gpu.Metal.commit()
+        let _ = dam.gpu.Metal.wait()
+        runs[q].done(ep)
+        runs[q].done(enc)
+    }
+    let s0 = std.perf.now_ns()
+    for q in 0..k {
+        let (ep, enc, _) = e.encode(mut runs[q], fbs[q], 1, t, lang)
+        dam.gpu.Metal.commit()
+        let _ = dam.gpu.Metal.wait()
+        runs[q].done(ep)
+        runs[q].done(enc)
+    }
+    let s1 = std.perf.now_ns()
+    let eps: Vec<dam.gpu.Buf> = []
+    let ens: Vec<dam.gpu.Buf> = []
+    for q in 0..k {
+        dam.gpu.Metal.lane(q.to_i32())
+        let (ep, enc, _) = e.encode(mut runs[q], fbs[q], 1, t, lang)
+        dam.gpu.Metal.commit()
+        eps.push(ep)
+        ens.push(enc)
+    }
+    for q in 0..k {
+        dam.gpu.Metal.lane(q.to_i32())
+        let _ = dam.gpu.Metal.wait()
+        runs[q].done(eps[q])
+        runs[q].done(ens[q])
+    }
+    dam.gpu.Metal.lane(0)
+    let s2 = std.perf.now_ns()
+    // one batch of k
+    let fe = runs[0].take(k * t * dam.fbank.BINS)
+    for q in 0..k {
+        let off = std.num.min(q * len, audio.len() - len)
+        fe.put(q * t * dam.fbank.BINS, features_par(audio[off..off + len], t))
+    }
+    for _ in 0..2 {
+        let s3 = std.perf.now_ns()
+        let (ep, enc, _) = e.encode(mut runs[0], fe, k, t, lang)
+        dam.gpu.Metal.commit()
+        let _ = dam.gpu.Metal.wait()
+        runs[0].done(ep)
+        runs[0].done(enc)
+        std.sys.Stdio.eprintln("  batch of $k: ${(std.perf.now_ns() - s3) / 1_000_000} ms")
+    }
+    for q in 0..k {
+        runs[q].close()
+    }
+    ((s1 - s0) / 1_000_000, (s2 - s1) / 1_000_000)
 }

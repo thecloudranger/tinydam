@@ -58,10 +58,14 @@ pub fn plan(vf: [bool], open0: u64, ctx: u64) -> Option<Plan> {
 /// The frames [a, b) a full pass hears (session.rs `compress`): silence before the first speech cut to 1 s, pauses
 /// over 1.6 s to 0.8 + 0.8 s, and 0.8 s of silence after. The original frame of each kept frame.
 pub fn kept(vf: [bool], a: u64, b: u64) -> Vec<u64> {
-    let n = b - a
+    kept_v(vf[a..b], b - a, a)
+}
+
+/// `kept` for `n` frames from frame `a` whose flags are `v` (a frame past the end of `v` is unvoiced).
+pub fn kept_v(v: [bool], n: u64, a: u64) -> Vec<u64> {
     let first = n
-    for i in 0..n {
-        if vf[a + i] {
+    for i in 0..std.num.min(n, v.len()) {
+        if v[i] {
             first = i
             break
         }
@@ -69,13 +73,13 @@ pub fn kept(vf: [bool], a: u64, b: u64) -> Vec<u64> {
     let keep: Vec<u64> = []
     let i: u64 = 0
     while i < n {
-        if vf[a + i] {
+        if i < v.len() && v[i] {
             keep.push(a + i)
             i += 1
             continue
         }
         let j = i
-        while j < n && !vf[a + j] {
+        while j < n && !(j < v.len() && v[j]) {
             j += 1
         }
         let lead = i < first
@@ -92,9 +96,14 @@ pub fn kept(vf: [bool], a: u64, b: u64) -> Vec<u64> {
 
 /// The audio of the kept frames, then the tail of silence.
 pub fn audio_of(audio: [f32], map: [u64]) -> Vec<f32> {
+    audio_from(audio, 0, map)
+}
+
+/// `audio_of` for audio that starts at frame `f0`.
+pub fn audio_from(audio: [f32], f0: u64, map: [u64]) -> Vec<f32> {
     let x: Vec<f32> = Vec.filled(map.len() * FR + TAIL, 0.0f32)
     for q in 0..map.len() {
-        let s = map[q] * FR
+        let s = (map[q] - f0) * FR
         let o = q * FR
         for i in 0..FR {
             x[o + i] = audio[s + i]
@@ -141,9 +150,9 @@ priv fn cut(ws: [dam.text.W], j: u64) -> u64 {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5).to_u64()
 }
 
-/// The piece's words (tokens on the recording's frames) given out, and the state moved on to the next piece
-/// (file.rs, after the decoding). Empty when the piece keeps no words (the cutting goes on from `st`).
-pub fn finish(mut st: State, p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.text.Lang, vf: [bool]) -> Vec<Word> {
+/// The words a piece keeps (the last one closed at a sentence end), and where the next piece starts with how much
+/// left context (file.rs, after the decoding).
+priv fn cut_piece(p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.text.Lang) -> (Vec<dam.text.W>, u64, u64) {
     // the left context's own words are dropped
     let o0 = (p.open0 * FR).to_f64() / SR.to_f64() - 0.02
     let ws = dam.text.timed_words(pieces, toks, 0.0)
@@ -179,8 +188,20 @@ pub fn finish(mut st: State, p: Plan, toks: [dam.decoder.Token], pieces: Vec<str
             ctx = 4 * SR / FR
         }
     }
-    next = std.num.max(next, p.open0 + 1)
     ws.truncate(keep)
+    (ws, std.num.max(next, p.open0 + 1), ctx)
+}
+
+/// Where the piece after `p` starts and its left context, from p's tokens.
+pub fn next_state(p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.text.Lang) -> (u64, u64) {
+    let (_, next, ctx) = cut_piece(p, toks, pieces, li)
+    (next, ctx)
+}
+
+/// The piece's words (tokens on the recording's frames) given out, and the state moved on to the next piece.
+/// Empty when the piece keeps no words (the cutting goes on from `st`).
+pub fn finish(mut st: State, p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.text.Lang, vf: [bool]) -> Vec<Word> {
+    let (ws, next, ctx) = cut_piece(p, toks, pieces, li)
     st.open0 = next
     st.ctx = ctx
     if ws.is_empty() {

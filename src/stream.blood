@@ -1,0 +1,106 @@
+/// The streaming pass (port of model.rs `Stream`): audio in any pieces, fbank frames as soon as their samples are
+/// there, the encoder over chunks of `chunk` frames at 50 Hz (windows of 2 chunk + 13 feature frames, every 2 chunk)
+/// with `left` frames of left context carried in the layers' states, and TDT greedy decoding that goes on from chunk
+/// to chunk. On the CPU: a chunk is small.
+namespace dam.stream
+
+pub struct Stream {
+    lang: u64
+    chunk: u64
+    left: u64
+    fb: dam.fbank.Fbank
+    /// samples from `audio0` on (what the next feature frames read)
+    audio: Vec<f32>
+    audio0: u64
+    /// feature frames from `feat0` on (what the next chunks read)
+    feats: Vec<f32>
+    feat0: u64
+    nfeat: u64
+    chunks: u64
+    rows: Vec<f32>
+    states: Vec<Vec<dam.encoder.LayerState>>
+    processed: u64
+    dec: dam.decoder.State
+    finished: bool
+}
+
+pub fn new(enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, lang: u64, chunk: u64, left: u64) -> Stream needs { dam.num.Libm } {
+    Stream {
+        lang,
+        chunk,
+        left,
+        fb: dam.fbank.Fbank.new(),
+        audio: [],
+        audio0: 0,
+        feats: [],
+        feat0: 0,
+        nfeat: 0,
+        chunks: 0,
+        rows: Vec.filled(3 * dam.encoder.FW * dam.encoder.C3, 0.0f32),
+        states: enc.stream_states(left),
+        processed: 0,
+        dec: dc.start(lang),
+        finished: false,
+    }
+}
+
+/// Feature frames per window.
+pub fn Stream.window(s: Stream) -> u64 {
+    2 * s.chunk + 13
+}
+
+/// Feed 16 kHz audio; the tokens decoded from the chunks it completed (model.rs `Stream::accept`).
+pub fn Stream.accept(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+    for v in x {
+        s.audio.push(v)
+    }
+    let n = s.audio0 + s.audio.len()
+    let ready = if s.finished { dam.fbank.num_frames(n) } else { dam.fbank.num_ready(n) }
+    if ready > s.nfeat {
+        let f = s.fb.frames_off(s.audio, s.audio0, s.nfeat, ready)
+        for v in f {
+            s.feats.push(v)
+        }
+        s.nfeat = ready
+    }
+    let out: Vec<dam.decoder.Token> = []
+    let win = s.window()
+    let step = 2 * s.chunk
+    let bins = dam.fbank.BINS
+    while s.chunks * step + win <= s.nfeat {
+        let s0 = s.chunks * step - s.feat0
+        let fw: Vec<f32> = s.feats.slice(s0 * bins, (s0 + win) * bins)
+        let (e, te) = enc.encode_chunk(fw, win, mut s.rows, mut s.states, s.left, s.processed, s.lang)
+        s.processed += s.chunk
+        let frame0 = s.chunks * s.chunk / 2
+        let toks = dc.greedy_stream(mut s.dec, e, te, s.lang, frame0)
+        for t in toks {
+            out.push(t)
+        }
+        s.chunks += 1
+    }
+    // keep only what the next frames and chunks read
+    let f0 = s.chunks * step
+    if f0 > s.feat0 {
+        s.feats = s.feats.slice((f0 - s.feat0) * bins, s.feats.len())
+        s.feat0 = f0
+    }
+    let a0 = std.num.max(if s.nfeat * 160 > 120 { s.nfeat * 160 - 120 } else { 0 }, s.audio0)
+    if s.nfeat > 0 && a0 > s.audio0 {
+        s.audio = s.audio.slice(a0 - s.audio0, s.audio.len())
+        s.audio0 = a0
+    }
+    out
+}
+
+/// End of input: silence so the last audio goes through (model.rs `Stream::finish`).
+pub fn Stream.finish(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+    let pad: Vec<f32> = Vec.filled(std.num.max(s.window() * 160, 16000), 0.0f32)
+    let out = s.accept(enc, dc, pad)
+    s.finished = true
+    let none: Vec<f32> = []
+    for t in s.accept(enc, dc, none) {
+        out.push(t)
+    }
+    out
+}

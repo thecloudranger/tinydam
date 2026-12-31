@@ -23,6 +23,14 @@ static int npipes;
 static id<MTLCommandBuffer> cmd;
 static id<MTLComputeCommandEncoder> enc;
 static id<MTLCommandBuffer> inflight;
+// lanes: separate queues whose work the GPU may run side by side (independent pieces); `queue`, `cmd`, `enc` and
+// `inflight` are the current lane's
+#define MAX_LANES 8
+static id<MTLCommandQueue> lane_queue[MAX_LANES];
+static id<MTLCommandBuffer> lane_cmd[MAX_LANES];
+static id<MTLComputeCommandEncoder> lane_enc[MAX_LANES];
+static id<MTLCommandBuffer> lane_inflight[MAX_LANES];
+static int lane;
 // profile mode: every dispatch runs in its own command buffer and its GPU time goes to its kernel's total
 static int profile;
 static double prof_time[MAX_PIPES];
@@ -41,6 +49,7 @@ int32_t dam_mtl_open(int32_t prof) {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 1;
         queue = [dev newCommandQueue];
+        lane_queue[0] = queue;
         MTLCompileOptions *o = [MTLCompileOptions new];
         // exact IEEE arithmetic: no fast math, no contraction of a * b + c, precise library functions
         o.mathMode = MTLMathModeSafe;
@@ -164,6 +173,23 @@ void dam_mtl_run(int32_t k, const uint64_t *bufs, size_t nb, const uint32_t *par
         if (cur_is_gemm) memcpy(cur_shape, params, 12);
         flush_one(k);
     }
+}
+
+// Make lane `i` (0..MAX_LANES) the current one: later dispatches, commit and wait are its own.
+void dam_mtl_lane(int32_t i) {
+    if (i < 0 || i >= MAX_LANES || i == lane || profile) return;
+    lane_cmd[lane] = cmd;
+    lane_enc[lane] = enc;
+    lane_inflight[lane] = inflight;
+    lane = i;
+    if (!lane_queue[i]) lane_queue[i] = [dev newCommandQueue];
+    queue = lane_queue[i];
+    cmd = lane_cmd[i];
+    enc = lane_enc[i];
+    inflight = lane_inflight[i];
+    lane_cmd[i] = nil;
+    lane_enc[i] = nil;
+    lane_inflight[i] = nil;
 }
 
 // Send the recorded work to the GPU (returns at once).

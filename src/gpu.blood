@@ -12,6 +12,7 @@ pub shareable extern service Metal {
     fn read(h: u64, off: u64, @ptr mut x: [f32], n: u64) = "dam_mtl_read"
     fn run(k: i32, @ptr bufs: [u64], nb: u64, @ptr params: [u32], np: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) = "dam_mtl_run"
     fn commit() = "dam_mtl_commit"
+    fn lane(i: i32) = "dam_mtl_lane"
     fn wait() -> f64 = "dam_mtl_wait"
     fn gpu_time() -> f64 = "dam_mtl_gpu_time"
     fn report() = "dam_mtl_report"
