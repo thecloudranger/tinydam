@@ -1,0 +1,148 @@
+/// tinydam's 16-bit CAM++ file (`tinydam campp16`): the network's weights at half the size of the ONNX file. Read
+/// back to f32 on load, so the computation and every kernel stay f32.
+///
+/// Layout, little-endian:
+///   "TDCAMP16"                    8 bytes
+///   u32 tensors
+///   per tensor: u32 name bytes, the name (UTF-8), u8 type (1: f32, 2: IEEE binary16), u32 values, the values
+/// Tensors of 1,024 values or fewer (biases, BatchNorm statistics, the two smallest convs) stay f32; the rest are
+/// rounded to the nearest binary16 (ties to even). Only the network's weights are kept (names `xvector.*` and
+/// `onnx::Conv_*`), in the ONNX file's order.
+namespace dam.speakers.f16
+
+const MAGIC: str = "TDCAMP16"
+const SMALL: u64 = 1024
+
+/// The binary16 bits nearest to x (ties to even; too large: infinity).
+pub fn from_f32(x: f32) -> u32 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let ef = (bits >> 23) & 0xff
+    let mant = bits & 0x7f_ffff
+    if ef == 0xff {
+        return sign | 0x7c00 | (if mant != 0 { 0x200 } else { 0 })
+    }
+    let e = ef.to_i64() - 127 + 15
+    if e >= 31 {
+        return sign | 0x7c00
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign
+        }
+        let m = mant | 0x80_0000
+        let shift = (14 - e).to_u32()
+        let r = m >> shift
+        let rem = m & ((1u32 << shift) - 1)
+        let half = 1u32 << (shift - 1)
+        if rem > half || (rem == half && r & 1 == 1) {
+            r += 1
+        }
+        return sign | r
+    }
+    let r = (e.to_u32() << 10) | (mant >> 13)
+    let rem = mant & 0x1fff
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) {
+        r += 1
+    }
+    sign | r
+}
+
+/// The network's weights out of every tensor of the ONNX file.
+pub fn weights(move ts: Map<str, Vec<f32>>) -> Map<str, Vec<f32>> {
+    let out: Map<str, Vec<f32>> = Map.new()
+    for k in ts.keys_view() {
+        if k.starts_with("xvector.") || k.starts_with("onnx::Conv_") {
+            if ts.get_view(k) is .Some(v) {
+                out.insert(k.clone(), v.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// The file's bytes.
+pub fn write(ts: Map<str, Vec<f32>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(MAGIC)
+    b.push_u32_le(ts.len().to_u32())
+    for k in ts.keys_view() {
+        let .Some(v) = ts.get_view(k) else {
+            continue
+        }
+        b.push_u32_le(k.len().to_u32())
+        b.push_str(k)
+        let small = v.len() <= SMALL
+        b.push_byte(if small { 1 } else { 2 })
+        b.push_u32_le(v.len().to_u32())
+        for x in v {
+            if small {
+                b.push_u32_le(x.to_bits())
+            } else {
+                b.push_u16_le(from_f32(x).to_u16())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Does `b` start like a 16-bit CAM++ file?
+pub fn is_f16(b: [u8]) -> bool {
+    if b.len() < 8 {
+        return false
+    }
+    let m: [u8] = MAGIC
+    for i in 0..8 {
+        if b[i] != m[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bad() -> dam.onnx.BadOnnx {
+    dam.onnx.BadOnnx { what: "16-bit CAM++ file: truncated or damaged" }
+}
+
+/// Every tensor of the file, widened to f32.
+pub fn read(b: [u8]) -> Map<str, Vec<f32>> fails { dam.onnx.BadOnnx } {
+    if !is_f16(b) || b.len() < 12 {
+        fail bad()
+    }
+    let out: Map<str, Vec<f32>> = Map.new()
+    let n = dam.tzf.u32_at(b, 8).to_u64()
+    let at: u64 = 12
+    for _ in 0..n {
+        if at + 4 > b.len() {
+            fail bad()
+        }
+        let nl = dam.tzf.u32_at(b, at).to_u64()
+        at += 4
+        if at + nl + 5 > b.len() {
+            fail bad()
+        }
+        let name = std.text.from_utf8_slice(b[at..at + nl]) catch {
+            std.Malformed { .. } => fail bad(),
+        }
+        at += nl
+        let ty = b[at]
+        let cnt = dam.tzf.u32_at(b, at + 1).to_u64()
+        at += 5
+        let w: u64 = if ty == 1 { 4 } else if ty == 2 { 2 } else { fail bad() }
+        if at + cnt * w > b.len() {
+            fail bad()
+        }
+        let v: Vec<f32> = Vec.with_capacity(cnt)
+        for i in 0..cnt {
+            if ty == 1 {
+                v.push(std.f32.from_bits(dam.tzf.u32_at(b, at + 4 * i)))
+            } else {
+                let h = b[at + 2 * i].to_u32() | (b[at + 2 * i + 1].to_u32() << 8)
+                v.push(dam.tzf.f16_to_f32(h))
+            }
+        }
+        at += cnt * w
+        out.insert(name, v)
+    }
+    out
+}

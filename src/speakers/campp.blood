@@ -140,9 +140,10 @@ priv fn bn_of(mut ld: Loader, p: str, c: u64) -> Bn fails { dam.onnx.BadOnnx } {
     Bn { s, b: sh }
 }
 
-/// The network from the bytes of the ONNX file.
+/// The network from the bytes of the ONNX file, or of tinydam's 16-bit file (dam.speakers.f16).
 pub fn load(b: [u8]) -> Campp fails { dam.onnx.BadOnnx } {
-    let ld = Loader { ts: dam.onnx.tensors(b)?, n: 0 }
+    let ts = if dam.speakers.f16.is_f16(b) { dam.speakers.f16.read(b)? } else { dam.onnx.tensors(b)? }
+    let ld = Loader { ts, n: 0 }
     let conv1 = conv_id(mut ld, 4372, 32, 1, 9)?
     let l10a = conv_id(mut ld, 4375, 32, 32, 9)?
     let l10b = conv_id(mut ld, 4378, 32, 32, 9)?

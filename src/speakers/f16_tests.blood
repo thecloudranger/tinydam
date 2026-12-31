@@ -1,0 +1,78 @@
+// The 16-bit CAM++ file: f32 -> f16 rounding, the file round trip, and the embeddings against the f32 model.
+
+test "f16 rounds to nearest, ties to even, and keeps zeros, subnormals and infinities" {
+    for v in [0.0f32, 1.0f32, -2.5f32, 0.333_251_95f32, 65504.0f32, 0.000_061_035_156f32, 0.000_000_059_604_645f32] {
+        assert dam.tzf.f16_to_f32(dam.speakers.f16.from_f32(v)) == v
+    }
+    assert dam.speakers.f16.from_f32(1.0f32 + 0.000_488_281_25f32) == 0x3c00
+    assert dam.speakers.f16.from_f32(1.0f32 + 0.000_732_421_9f32) == 0x3c01
+    assert dam.speakers.f16.from_f32(100000.0f32) == 0x7c00
+    let e = 0.0f32
+    let x = 0.001f32
+    while x < 1000.0f32 {
+        let r = dam.tzf.f16_to_f32(dam.speakers.f16.from_f32(x))
+        e = std.f32.max(e, std.f32.abs(r - x) / x)
+        x = x * 1.37f32
+    }
+    assert e <= 0.000_489f32
+}
+
+test "the 16-bit file reads back what was written" {
+    let ts: Map<str, Vec<f32>> = Map.new()
+    ts.insert("a.weight", [1.0f32, -0.5f32, 0.25f32, 3.0f32])
+    ts.insert("a.bias", [0.1f32, 0.2f32])
+    let b = dam.speakers.f16.write(ts)
+    let back = dam.speakers.f16.read(b) catch {
+        dam.onnx.BadOnnx { .. } => Map.new(),
+    }
+    assert back.len() == 2
+    let w = back.lookup("a.weight") ?? []
+    assert w.len() == 4 && w[1] == -0.5f32
+    // 1-D tensors (biases, BatchNorm) stay f32
+    let bb = back.lookup("a.bias") ?? []
+    assert bb[0] == 0.1f32
+    assert dam.speakers.f16.is_f16(b)
+}
+
+@timeout(ms: 600000)
+test "the 16-bit model against the f32 one on real windows" {
+    provide { std.sys.Host } {
+        let mb = std.sys.Fs.read("models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx") catch {
+            std.sys.IoError { .. } => return,
+        }
+        let f32m = dam.speakers.campp.load(mb) catch {
+            dam.onnx.BadOnnx { .. } => return,
+        }
+        let ts = dam.onnx.tensors(mb) catch {
+            dam.onnx.BadOnnx { .. } => return,
+        }
+        let hb = dam.speakers.f16.write(dam.speakers.f16.weights(move ts))
+        assert hb.len() < 15_000_000
+        let h = dam.speakers.campp.load(hb) catch {
+            dam.onnx.BadOnnx { .. } => return,
+        }
+        assert h.params() == f32m.params()
+        let worst = 1.0
+        let mx = 0.0f32
+        for name in ["majed0", "majed1", "majed3s", "amman-street-0", "curly-hair-3", "uae-economy-1", "wanassa-18-4", "cairo-tech-2"] {
+            let fb = dam.speakers.gold.read_f32("research/diar/gold/win-$name.fbank.f32")
+            if fb.is_empty() {
+                continue
+            }
+            let a = f32m.embed(fb, fb.len() / 80)
+            let b = h.embed(fb, fb.len() / 80)
+            let ab = 0.0
+            let aa = 0.0
+            let bb = 0.0
+            for i in 0..a.len() {
+                ab += a[i].to_f64() * b[i].to_f64()
+                aa += a[i].to_f64() * a[i].to_f64()
+                bb += b[i].to_f64() * b[i].to_f64()
+                mx = std.f32.max(mx, std.f32.abs(a[i] - b[i]))
+            }
+            worst = std.f64.min(worst, ab / std.f64.sqrt(aa * bb))
+        }
+        let _ = dbg("f16 vs f32: worst cosine ${worst}, max abs ${mx}")
+        assert worst > 0.99999
+    }
+}

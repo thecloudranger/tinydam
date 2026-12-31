@@ -40,6 +40,8 @@ pub struct Turn {
 
 /// SHA-256 of 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx.
 pub const MODEL_SHA256: str = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+/// SHA-256 of that file through `tinydam campp16` (dam.speakers.f16; the conversion is deterministic).
+pub const MODEL16_SHA256: str = "1c53a8ab6da4fee1957db075f8e8d07339b064c12fe870a934af5e3a71ad391f"
 
 pub struct Speakers {
     model: dam.speakers.campp.Campp
@@ -50,7 +52,8 @@ pub struct Speakers {
 
 /// The speaker stage from the bytes of the CAM++ ONNX file.
 pub fn load(b: [u8]) -> Speakers needs { dam.num.Libm } fails { dam.onnx.BadOnnx } {
-    let known = dam.speakers.sha256.hex(b) == MODEL_SHA256
+    let h = dam.speakers.sha256.hex(b)
+    let known = h == MODEL_SHA256 || h == MODEL16_SHA256
     Speakers { model: dam.speakers.campp.load(b)?, fb: dam.speakers.fbank.Fbank.new(), known }
 }
 

@@ -15,6 +15,8 @@ Reported:
   within +/- 1 s.
 - Speaker counts. Reference speakers with less than --min-speaker seconds in total (default 30 for TurboScribe, 0
   for RTTM) are strays: their time is left out of scoring and they are not counted.
+- Interruption zones, a proxy for crosstalk: +/- 2 s around reference changes with under 0.5 s between the turns;
+  their share of the scored speech and of the confusion.
 - The longest stretches where the two disagree (confusion after pairing), to listen to.
 """
 
@@ -200,6 +202,22 @@ def score(ref, hyp, min_speaker, collar, top):
         if c > 0:
             wrong[i] = True
     der = (miss + fa + conf) / total if total else 0.0
+    # interruption zones (a proxy for crosstalk, which neither reference marks): +/- 2 s around a reference change
+    # where the next speaker starts less than 0.5 s after the last one stops
+    seq = []
+    for a, b, sp in sorted(t for t in ref if t[2] not in strays):
+        if seq and seq[-1][2] == sp:
+            seq[-1] = (seq[-1][0], max(seq[-1][1], b), sp)
+        else:
+            seq.append((a, b, sp))
+    zone = [False] * n
+    for i in range(1, len(seq)):
+        if seq[i][0] - seq[i - 1][1] < 0.5:
+            c = 0.5 * (seq[i][0] + seq[i - 1][1])
+            for j in range(max(0, int((c - 2.0) / STEP)), min(n, int((c + 2.0) / STEP))):
+                zone[j] = True
+    zs = sum(1 for i in range(n) if zone[i] and not skip[i] and rf[i])
+    zc = sum(1 for i in range(n) if zone[i] and wrong[i])
     # disagreements: confusion stretches, joined over gaps under 1 s
     spans = []
     i = 0
@@ -240,6 +258,8 @@ def score(ref, hyp, min_speaker, collar, top):
         "hyp_speakers": len(hs),
         "hyp_speakers_30s": sum(1 for v in htot.values() if v >= 30.0),
         "disagree": out_spans,
+        "zone_share": zs / total if total else 0.0,
+        "conf_in_zones": zc / conf if conf else 0.0,
     }
 
 
@@ -272,6 +292,7 @@ def main(argv):
     print(f"DER {100 * r['der']:.1f}% (miss {100 * r['miss']:.1f}, false alarm {100 * r['fa']:.1f}, confusion {100 * r['conf']:.1f}) over {r['scored_s']:.0f} s scored")
     print(f"changes: precision {100 * r['change_p']:.0f}%, recall {100 * r['change_r']:.0f}% (+/- 1 s)")
     print(f"speakers: reference {r['ref_speakers']} (+{r['ref_strays']} strays), hypothesis {r['hyp_speakers']} ({r['hyp_speakers_30s']} with >= 30 s)")
+    print(f"interruption zones: {100 * r['zone_share']:.0f}% of scored speech, {100 * r['conf_in_zones']:.0f}% of the confusion")
     for d in r["disagree"]:
         print(f"  {d['from']} - {d['to']} ({d['secs']} s): reference speaker {d['ref']}, tinydam speaker {d['hyp']} (paired with {d['hyp_as']})")
     return 0
