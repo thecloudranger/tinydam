@@ -1,0 +1,102 @@
+/// The recognizer: model file -> encoder, decoder, pieces, languages; audio -> text. Phase 1 cuts the audio into
+/// fixed 20 s pieces and decodes each on the CPU. The stages meet at plain f32 buffers (features, encoder output,
+/// tokens) so another backend can replace the encoder or the decoder.
+namespace dam.asr
+
+pub const SAMPLE_RATE: u64 = 16000
+/// Samples per piece (20 s).
+pub const PIECE: u64 = 320_000
+
+pub struct Model {
+    encoder: dam.encoder.Encoder
+    decoder: dam.decoder.Decoder
+    pieces: Vec<str>
+    langs: Vec<dam.text.Lang>
+}
+
+pub struct BadLang {
+    what: str
+}
+
+pub fn load(move bytes: Vec<u8>) -> Model fails { dam.tzf.BadModel } {
+    let z = dam.tzf.parse(move bytes)?
+    if z.text_of("arch") is .Some(_) || z.cfg.contains("arch") {
+        fail dam.tzf.BadModel { what: "model file: Zapformer models are not supported yet" }
+    }
+    let encoder = dam.encoder.load(z)?
+    let decoder = dam.decoder.load(z)?
+    let langs = dam.text.langs(z)?
+    Model { encoder, decoder, pieces: z.pieces.clone(), langs }
+}
+
+/// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
+/// first variant the model has).
+pub fn Model.lang(m: Model, code: str) -> u64 fails { BadLang } {
+    let want = code.trim().replace("_", "-")
+    for k in 0..m.langs.len() {
+        if std.text.eq_fold(m.langs[k].code.replace("_", "-"), want) {
+            return k
+        }
+    }
+    for k in 0..m.langs.len() {
+        let base = (m.langs[k].code.split("-"))[0]
+        if std.text.eq_fold(base, want) {
+            return k
+        }
+    }
+    let all: Vec<str> = []
+    for l in m.langs {
+        all.push(l.code.clone())
+    }
+    fail BadLang { what: "this model does not have the language '$code'; it has: ${std.text.join(all, ", ")}" }
+}
+
+/// Fbank features of one piece (t x 80).
+pub fn features(x: [f32]) -> (Vec<f32>, u64) needs { dam.num.Libm } {
+    let t = dam.fbank.num_frames(x.len())
+    let fb = dam.fbank.Fbank.new()
+    (fb.frames(x, t), t)
+}
+
+/// Tokens of one piece of audio (model.rs `Model::full` with beam 1): none for under 16 feature frames.
+pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+    let (feats, t) = features(x)
+    if t < 16 {
+        return []
+    }
+    let (enc, te) = m.encoder.encode(feats, t, lang)
+    m.decoder.greedy(enc, te, lang)
+}
+
+/// The text of a recording: 20 s pieces, each decoded; words joined with spaces, a capital after a sentence end,
+/// quotes paired per piece, a full stop at the end if the model wrote none.
+pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.num.Libm } {
+    let li = m.langs[lang]
+    let n = (audio.len() + PIECE - 1) / PIECE
+    let all: Vec<str> = []
+    let ended = true
+    for p in 0..n {
+        let a = p * PIECE
+        let b = std.num.min(a + PIECE, audio.len())
+        let toks = m.piece_tokens(audio[a..b], lang)
+        let ws = dam.text.words(m.pieces, toks)
+        if ws.is_empty() {
+            continue
+        }
+        if ended {
+            ws[0] = dam.text.cap(ws[0])
+        }
+        if p + 1 == n {
+            let last = ws.len() - 1
+            ws[last] = dam.text.close(ws[last], li)
+        }
+        let ws = dam.text.balance_quotes(move ws)
+        if !ws.is_empty() {
+            ended = dam.text.is_end(ws[ws.len() - 1], li)
+        }
+        for w in ws {
+            all.push(dam.text.show_quotes(w, li))
+        }
+    }
+    std.text.join(all, " ")
+}

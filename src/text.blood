@@ -1,0 +1,256 @@
+/// Words out of tokens and the text touches: sentence ends, capitals, paired quotes (port of text.rs `words`,
+/// `is_end`, `trim_trail`, `cap`, `balance_quotes`, `show_quotes`), and the writing rules of a language from the
+/// model file (model.rs `LangInfo`).
+namespace dam.text
+
+/// The model's end-of-utterance token (text.rs `EOU_TOKEN`): not text.
+const EOU_TOKEN: u64 = 12
+
+/// How a language is written (only what phase 1 uses).
+pub struct Lang {
+    code: str
+    full_stop: u32
+    quotes: Option<(u32, u32)>
+    ends: Vec<u32>
+    trim: Vec<u32>
+}
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.scalar_at(s, at)
+        out.push(c)
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    out
+}
+
+priv fn str_of(cs: [u32]) -> str {
+    let s = ""
+    for c in cs {
+        std.text.push_scalar(mut s, c)
+    }
+    s
+}
+
+/// The languages of a TZF3+ file (model.rs `file_langs`).
+pub fn langs(z: dam.tzf.Tzf) -> Vec<Lang> fails { dam.tzf.BadModel } {
+    let n = z.setting("n_langs", 1, 256)?
+    let out: Vec<Lang> = []
+    for k in 0..n {
+        let .Some(code) = z.text_of("lang.$k") else {
+            fail dam.tzf.BadModel { what: "model file: language $k has no code" }
+        }
+        let fs = chars_of(z.text_of("lang.${k}.full_stop") ?? ".")
+        let q = chars_of(z.text_of("lang.${k}.quotes") ?? "")
+        let quotes: Option<(u32, u32)> = if q.len() >= 2 { .Some((q[0], q[1])) } else { .None }
+        out.push(Lang {
+            code,
+            full_stop: if fs.is_empty() { '.' } else { fs[0] },
+            quotes,
+            ends: chars_of(z.text_of("lang.${k}.ends") ?? ""),
+            trim: chars_of(z.text_of("lang.${k}.trim") ?? ""),
+        })
+    }
+    out
+}
+
+/// Pieces -> words: "▁" starts a word, other pieces stick to the word before (text.rs `words`).
+pub fn words(pieces: Vec<str>, toks: [dam.decoder.Token]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in toks {
+        if k.id == EOU_TOKEN {
+            continue
+        }
+        let p = if k.id < pieces.len() { pieces[k.id].clone() } else { "" }
+        if !out.is_empty() && !p.starts_with("▁") {
+            let last = out.len() - 1
+            out[last].push(p)
+        } else {
+            out.push(p.replace("▁", ""))
+        }
+    }
+    out.retain { w => !w.is_empty() }
+    out
+}
+
+priv fn has(cs: [u32], c: u32) -> bool {
+    for x in cs {
+        if x == c {
+            return true
+        }
+    }
+    false
+}
+
+/// Ends a sentence: . ? ! … ។ ؟ or one of the language's own ends, optionally followed by a closing quote.
+pub fn is_end(w: str, lang: Lang) -> bool {
+    let cs = chars_of(w)
+    let n = cs.len()
+    if n > 0 && (cs[n - 1] == '"' || cs[n - 1] == 0xbb) {
+        n -= 1
+    }
+    if n == 0 {
+        return false
+    }
+    let c = cs[n - 1]
+    c == '.' || c == '?' || c == '!' || c == 0x2026 || c == 0x17d4 || c == 0x061f || has(lang.ends, c)
+}
+
+/// Without trailing , ; : — – - ، ؛ or the language's own trailing marks.
+pub fn trim_trail(w: str, lang: Lang) -> str {
+    let cs = chars_of(w)
+    let n = cs.len()
+    while n > 0 {
+        let c = cs[n - 1]
+        if c == ',' || c == ';' || c == ':' || c == 0x2014 || c == 0x2013 || c == '-' || c == 0x060c || c == 0x061b || has(lang.trim, c) {
+            n -= 1
+        } else {
+            break
+        }
+    }
+    str_of(cs[0..n])
+}
+
+/// The word with the full stop a sentence gets when the model wrote none.
+pub fn close(w: str, lang: Lang) -> str {
+    if is_end(w, lang) {
+        return w.clone()
+    }
+    let s = trim_trail(w, lang)
+    std.text.push_scalar(mut s, lang.full_stop)
+    s
+}
+
+priv fn alnum(c: u32) -> bool {
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+/// The first letter in upper case (not after a digit: "20th").
+pub fn cap(w: str) -> str {
+    let cs = chars_of(w)
+    for i in 0..cs.len() {
+        if alnum(cs[i]) {
+            if std.text.is_alphabetic(std.text.Char(cs[i])) {
+                let u: u32 = std.text.upper_char(std.text.Char(cs[i]))
+                cs[i] = u
+                return str_of(cs)
+            }
+            return w.clone()
+        }
+    }
+    w.clone()
+}
+
+/// Quote marks that pair up stay; the direction comes from the position first (text.rs `balance_quotes`).
+pub fn balance_quotes(move ws: Vec<str>) -> Vec<str> {
+    let lq: u32 = 0xab
+    let rq: u32 = 0xbb
+    let cw: Vec<Vec<u32>> = []
+    for w in ws {
+        let cs = chars_of(w)
+        // leading run of non-letters / non-digits: » there opens
+        let front: u64 = cs.len()
+        for i in 0..cs.len() {
+            if alnum(cs[i]) {
+                front = i
+                break
+            }
+        }
+        for i in 0..front {
+            if cs[i] == rq {
+                cs[i] = lq
+            }
+        }
+        // trailing run: « there closes
+        let back: u64 = 0
+        let i = cs.len()
+        while i > 0 {
+            if alnum(cs[i - 1]) {
+                back = i
+                break
+            }
+            i -= 1
+        }
+        for j in back..cs.len() {
+            if cs[j] == lq {
+                cs[j] = rq
+            }
+        }
+        cw.push(cs)
+    }
+    let open: Vec<u64> = []
+    for i in 0..cw.len() {
+        let t: Vec<u32> = []
+        for c in cw[i] {
+            if c == lq {
+                open.push(i)
+                t.push(c)
+            } else if c == rq {
+                if !open.is_empty() {
+                    let _ = try open.pop()
+                    t.push(c)
+                }
+            } else {
+                t.push(c)
+            }
+        }
+        cw[i] = t
+    }
+    for i in open {
+        let j = cw[i].len()
+        while j > 0 {
+            if cw[i][j - 1] == lq {
+                let rest: Vec<u32> = []
+                for x in 0..cw[i].len() {
+                    if x != j - 1 {
+                        rest.push(cw[i][x])
+                    }
+                }
+                cw[i] = rest
+                break
+            }
+            j -= 1
+        }
+    }
+    let out: Vec<str> = []
+    for cs in cw {
+        if !cs.is_empty() {
+            out.push(str_of(cs))
+        }
+    }
+    out
+}
+
+/// « » as the language writes them.
+pub fn show_quotes(w: str, lang: Lang) -> str {
+    let .Some((a, b)) = lang.quotes else {
+        return w.clone()
+    }
+    let cs = chars_of(w)
+    for i in 0..cs.len() {
+        if cs[i] == 0xab {
+            cs[i] = a
+        } else if cs[i] == 0xbb {
+            cs[i] = b
+        }
+    }
+    str_of(cs)
+}
+
+test "sentence ends and trims" {
+    let l = Lang { code: "ar", full_stop: '.', quotes: .None, ends: [], trim: [] }
+    assert is_end("اليوم.", l)
+    assert !is_end("اليوم،", l)
+    assert close("اليوم،", l) == "اليوم."
+    assert cap("hello") == "Hello"
+    assert cap("20th") == "20th"
+}
+
+test "quotes pair up" {
+    let ws: Vec<str> = ["«Да»,", "сказал", "«", "он"]
+    let out = balance_quotes(ws)
+    assert out.len() == 3
+    assert out[0] == "«Да»,"
+}
