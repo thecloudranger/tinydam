@@ -133,6 +133,7 @@ pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.nu
 }
 
 /// Time spent per stage (ns), for TINYDAM_TIMES.
+@derive(Copy)
 pub struct Times {
     fbank: u64
     encode_wait: u64
@@ -159,18 +160,29 @@ priv fn batch_features(audio: [f32], a: u64, b: u64, len: u64, t: u64, fe: dam.g
     }
 }
 
+/// How the GPU path runs: pieces per pass, and which GEMM kernels (for comparing them).
+@derive(Copy)
+pub struct GpuOpts {
+    batch: u64
+    /// simdgroup-matrix GEMMs (else the scalar ones)
+    mma: bool
+    /// fragments straight from device memory (else through threadgroup tiles)
+    direct: bool
+}
+
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
 /// GPU together; while it encodes one batch the CPU decodes the previous one (a piece per thread) and computes the
 /// next one's features.
-pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, direct: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, opts: GpuOpts, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if m.gpu.is_empty() {
         return ""
     }
     let e = m.gpu[0]
     let dc = m.decoder
     let r = dam.gencoder.Run.new(dam.gencoder.kernels())
-    r.mma = mma
-    r.direct = direct
+    r.mma = opts.mma
+    r.direct = opts.direct
+    let batch = opts.batch
     let n = piece_count(audio.len())
     let full = audio.len() / PIECE
     let jd = e.joiner_dim()

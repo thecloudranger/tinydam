@@ -5,7 +5,6 @@ namespace dam.gencoder
 
 
 /// Kernel numbers (pipelines) of src/metal/kernels.metal.
-@derive(Copy)
 pub struct Ks {
     gemm_nt: i32
     gemm_nn: i32
@@ -168,7 +167,7 @@ pub fn Ks.all_found(k: Ks) -> bool {
     true
 }
 
-pub fn Run.new(ks: Ks) -> Run {
+pub fn Run.new(move ks: Ks) -> Run {
     Run { ks, bufs: [], busy: [], pe_t: [], pe: [], mma: true, direct: true }
 }
 

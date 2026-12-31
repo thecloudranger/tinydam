@@ -53,7 +53,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             i += 2
         } else if args[i] == "--batch" && i + 1 < args.len() {
             batch = std.num.parse_u64(args[i + 1]) catch {
-                _ => 0,
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
             }
             if batch == 0 || batch > 64 {
                 std.sys.Stdio.eprintln("tinydam: --batch takes 1..64")
@@ -118,7 +119,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t1 = std.perf.now_ns()
     let tm = dam.asr.Times.new()
-    let text = if use_gpu { model.transcribe_gpu(audio, k, batch, std.sys.Env.var("TINYDAM_NOMMA").is_none(), std.sys.Env.var("TINYDAM_TILED").is_none(), mut tm) } else { model.transcribe(audio, k) }
+    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none() }
+    let text = if use_gpu { model.transcribe_gpu(audio, k, opts, mut tm) } else { model.transcribe(audio, k) }
     let t2 = std.perf.now_ns()
     std.sys.Stdio.write_out("$text\n")?
     if std.sys.Env.var("TINYDAM_TIMES") is .Some(_) {
