@@ -1,0 +1,200 @@
+/// Kaldi log-mel filterbank as TinyASR computes it (port of fbank.rs): 25 ms povey window every 10 ms, DC offset
+/// removed, pre-emphasis 0.97, 512-point power spectrum, 80 mel bins from 20 Hz to 7600 Hz, no dither, frame i
+/// centred on sample 160 i + 80, samples past either end mirrored.
+namespace dam.fbank
+
+pub const BINS: u64 = 80
+const LEN: u64 = 400
+const SHIFT: u64 = 160
+const FFT: u64 = 512
+const H: u64 = 256
+
+pub struct Fbank {
+    window: Vec<f32>
+    mel_first: Vec<u64>
+    mel_w: Vec<Vec<f32>>
+    tw_c: Vec<f32>
+    tw_s: Vec<f32>
+}
+
+priv fn mel_scale(f: f64) -> f64 needs { dam.num.Libm } {
+    1127.0 * dam.num.Libm.log(1.0 + f / 700.0)
+}
+
+const PI64: f64 = std.f64.from_bits(0x4009_21fb_5444_2d18)
+
+/// Port of fbank.rs `Fbank::new`.
+pub fn Fbank.new() -> Fbank needs { dam.num.Libm } {
+    let window: Vec<f32> = []
+    for i in 0..LEN {
+        let c = dam.num.Libm.cos(2.0 * PI64 * i.to_f64() / (LEN - 1).to_f64())
+        window.push(dam.num.Libm.pow(0.5 - 0.5 * c, 0.85).to_f32())
+    }
+    let lo = mel_scale(20.0)
+    let hi = mel_scale(8000.0 - 400.0)
+    let delta = (hi - lo) / (BINS + 1).to_f64()
+    let mel_first: Vec<u64> = []
+    let mel_w: Vec<Vec<f32>> = []
+    for b in 0..BINS {
+        let l = lo + b.to_f64() * delta
+        let c = lo + (b + 1).to_f64() * delta
+        let r = lo + (b + 2).to_f64() * delta
+        let first = std.u64.MAX
+        let w: Vec<f32> = []
+        for i in 0..FFT / 2 {
+            let m = mel_scale(i.to_f64() * 16000.0 / FFT.to_f64())
+            if m > l && m < r {
+                if first == std.u64.MAX {
+                    first = i
+                }
+                let v = if m <= c { (m - l) / (c - l) } else { (r - m) / (r - c) }
+                w.push(v.to_f32())
+            }
+        }
+        mel_first.push(first)
+        mel_w.push(w)
+    }
+    let tw_c: Vec<f32> = []
+    let tw_s: Vec<f32> = []
+    for k in 0..FFT / 2 {
+        let a = -2.0 * PI64 * k.to_f64() / FFT.to_f64()
+        let sc = dam.num.Libm.sincos(a)
+        tw_c.push(sc.c.to_f32())
+        tw_s.push(sc.s.to_f32())
+    }
+    Fbank { window, mel_first, mel_w, tw_c, tw_s }
+}
+
+/// Frames for `n` samples (fbank.rs `num_frames`).
+pub fn num_frames(n: u64) -> u64 {
+    (n + SHIFT / 2) / SHIFT
+}
+
+/// In-place radix-2 FFT of length 256 (fbank.rs `fft_half`).
+priv fn fft_half(fb: Fbank, mut re: [f32; 256], mut im: [f32; 256]) {
+    let j: u64 = 0
+    for i in 1..H {
+        let bit = H >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let t = re[i]
+            re[i] = re[j]
+            re[j] = t
+            let u = im[i]
+            im[i] = im[j]
+            im[j] = u
+        }
+    }
+    let len: u64 = 2
+    while len <= H {
+        let step = FFT / len
+        let half = len / 2
+        let s: u64 = 0
+        while s < H {
+            for k in 0..half {
+                let c = fb.tw_c[k * step]
+                let d = fb.tw_s[k * step]
+                let a = s + k
+                let b = s + k + half
+                let xr = re[b] * c - im[b] * d
+                let xi = re[b] * d + im[b] * c
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+            }
+            s += len
+        }
+        len = len << 1
+    }
+}
+
+/// Frame `i` of `x` into out[o..o + 80] (fbank.rs `frame`, with `off` = 0).
+priv fn frame(fb: Fbank, x: [f32], i: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
+    let n: i64 = x.len().to_i64()
+    let start: i64 = (i * SHIFT).to_i64() + (SHIFT / 2).to_i64() - (LEN / 2).to_i64()
+    let w: [f32; 400] = [0.0f32; 400]
+    if start >= 0 && start.to_u64() + LEN <= x.len() {
+        let s0 = start.to_u64()
+        for j in 0..LEN {
+            w[j] = x[s0 + j]
+        }
+    } else {
+        for j in 0..LEN {
+            let s = start + j.to_i64()
+            while s < 0 || s >= n {
+                s = if s < 0 { -s - 1 } else { 2 * n - 1 - s }
+            }
+            w[j] = x[s.to_u64()]
+        }
+    }
+    let sum = -0.0f32
+    for j in 0..LEN {
+        sum = sum + w[j]
+    }
+    let mean = sum / 400.0f32
+    for j in 0..LEN {
+        w[j] = w[j] - mean
+    }
+    let j = LEN - 1
+    while j >= 1 {
+        w[j] = w[j] - 0.97f32 * w[j - 1]
+        j -= 1
+    }
+    w[0] = w[0] - 0.97f32 * w[0]
+    let re: [f32; 256] = [0.0f32; 256]
+    let im: [f32; 256] = [0.0f32; 256]
+    for k in 0..LEN / 2 {
+        re[k] = w[2 * k] * fb.window[2 * k]
+        im[k] = w[2 * k + 1] * fb.window[2 * k + 1]
+    }
+    fft_half(fb, mut re, mut im)
+    let pow: [f32; 256] = [0.0f32; 256]
+    let x0 = re[0] + im[0]
+    pow[0] = x0 * x0
+    for k in 1..H / 2 {
+        let nk = H - k
+        let zr = re[k]
+        let zi = im[k]
+        let znr = re[nk]
+        let zni = im[nk]
+        let er = 0.5f32 * (zr + znr)
+        let ei = 0.5f32 * (zi - zni)
+        let or = 0.5f32 * (zi + zni)
+        let oi = 0.5f32 * (znr - zr)
+        let c = fb.tw_c[k]
+        let s = fb.tw_s[k]
+        let tr = or * c - oi * s
+        let ti = or * s + oi * c
+        let ar = er + tr
+        let ai = ei + ti
+        let br = er - tr
+        let bi = ti - ei
+        pow[k] = ar * ar + ai * ai
+        pow[nk] = br * br + bi * bi
+    }
+    let q = H / 2
+    pow[q] = re[q] * re[q] + im[q] * im[q]
+    for b in 0..BINS {
+        let first = fb.mel_first[b]
+        let mw = fb.mel_w.get_view(b) ?? return
+        let e = -0.0f32
+        for t in 0..mw.len() {
+            e = e + mw[t] * pow[first + t]
+        }
+        out[o + b] = dam.num.Libm.logf(if e > std.f32.EPSILON { e } else { std.f32.EPSILON })
+    }
+}
+
+/// Frames 0..t of `x` (t x 80).
+pub fn Fbank.frames(fb: Fbank, x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm } {
+    let out: Vec<f32> = Vec.filled(t * BINS, 0.0f32)
+    for i in 0..t {
+        frame(fb, x, i, mut out, i * BINS)
+    }
+    out
+}
