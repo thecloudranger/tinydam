@@ -4,9 +4,9 @@
 /// Activations are row-major t x channels.
 namespace dam.encoder
 
-const RB: u64 = 64
-const FW: u64 = 19
-const C3: u64 = 128
+pub const RB: u64 = 64
+pub const FW: u64 = 19
+pub const C3: u64 = 128
 
 pub struct BiasNorm {
     bias: Vec<f32>
@@ -109,7 +109,7 @@ pub fn load_linear(z: dam.tzf.Tzf, name: str, bias: bool) -> dam.linear.Linear f
 }
 
 /// (rows x cols) -> (cols x rows).
-priv fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+pub fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
     let t: Vec<f32> = Vec.filled(x.len(), 0.0f32)
     for r in 0..rows {
         for c in 0..cols {
@@ -296,7 +296,7 @@ priv fn add_into(mut x: [f32], y: [f32]) {
 }
 
 /// Compact relative positional encoding of relative position v (model.rs `rel_pe`).
-priv fn rel_pe(v: f32, dim: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
+pub fn rel_pe(v: f32, dim: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
     let cl = std.f32.sqrt(dim.to_f32())
     let av = if v < 0.0f32 { -v } else { v }
     let sign = if v < 0.0f32 { -1.0f32 } else { 1.0f32 }

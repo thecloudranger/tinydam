@@ -227,8 +227,13 @@ priv fn argmax(v: [f32], from: u64) -> u64 {
 /// TDT greedy over `t` encoder frames (model.rs `greedy_tdt`): after a token or blank the frame moves on by the
 /// predicted duration (a blank by at least 1; after TDT_MAX_SYM zero-duration tokens in a row by 1).
 pub fn Decoder.greedy(dc: Decoder, enc: [f32], t: u64, lang: u64) -> Vec<Token> {
-    let st = dc.start(lang)
     let ep = dc.j_enc.apply(enc, t)
+    dc.greedy_ep(ep, t, lang)
+}
+
+/// TDT greedy from the joiner's encoder projection `ep` (t x joiner dim) of the encoder output.
+pub fn Decoder.greedy_ep(dc: Decoder, ep: [f32], t: u64, lang: u64) -> Vec<Token> {
+    let st = dc.start(lang)
     let jd = dc.j_enc.n
     let out = dc.j_out[lang]
     let ids = dc.j_ids[lang]

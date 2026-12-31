@@ -103,3 +103,372 @@ kernel void selftest(device const float *a [[buffer(0)]], device const float *b 
     }
     out[i] = r;
 }
+
+// SwooshL (left) or SwooshR of value v at place `pos` of a piece of `total` values that the CPU path cuts into
+// blocks of `blk` values: the NEON part covers whole runs of 16 from each block's start, the rest is scalar.
+static inline float swoosh_at(float v, uint pos, uint total, uint blk, bool left) {
+    uint start = pos / blk * blk;
+    uint len = min(blk, total - start);
+    bool neon = pos - start < len / 16 * 16;
+    float shift = left ? 4.0f : 1.0f;
+    float c = left ? 0.035f : 0.3132617f;
+    return neon ? swoosh_neon(v, shift, c) : swoosh_scalar(v, shift, c);
+}
+
+// ----------------------------------------------------------------------------------------------- GEMM
+// C = A B^T (gemm_nt: B is N rows of K) or A B (gemm_nn: B is K rows of N), each output one fused chain over k in
+// order, starting from the bias (or 0), as dam.linear does. Batched over z = zb * zh + zi with strides per part.
+struct GemmP {
+    uint M, N, K, lda, ldb, ldc, aoff, boff, coff;
+    uint zh, a_zb, a_zh, b_zb, b_zh, c_zb, c_zh;
+    uint flags, rpp, blk, roff, r_zb;
+};
+constant uint G_BIAS = 1, G_RESID = 2, G_Q8 = 4, G_SWL = 8, G_SWR = 16;
+
+#define BM 64
+#define BN 64
+#define BK 16
+
+template <bool NN>
+static inline void gemm_body(device const float *A, device const float *B, device const float *bias,
+                             device const float *scale, device float *C, device const float *R, constant GemmP &p,
+                             uint3 tg, uint2 tid, threadgroup float (*As)[BM], threadgroup float (*Bs)[BN]) {
+    uint z = tg.z;
+    uint zb = z / p.zh, zi = z % p.zh;
+    device const float *a = A + p.aoff + zb * p.a_zb + zi * p.a_zh;
+    device const float *b = B + p.boff + zb * p.b_zb + zi * p.b_zh;
+    uint m0 = tg.y * BM, n0 = tg.x * BN;
+    uint tx = tid.x, ty = tid.y;
+    uint lid = ty * 16 + tx;
+    float acc[4][4];
+    bool q8 = (p.flags & G_Q8) != 0;
+    for (uint j = 0; j < 4; j++) {
+        uint n = n0 + tx + 16 * j;
+        float init = (!q8 && (p.flags & G_BIAS) && n < p.N) ? bias[n] : 0.0f;
+        for (uint i = 0; i < 4; i++) acc[i][j] = init;
+    }
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        {
+            uint r = lid / 4, kq = (lid % 4) * 4;
+            uint m = m0 + r;
+            for (uint q = 0; q < 4; q++) {
+                uint k = k0 + kq + q;
+                As[kq + q][r] = (m < p.M && k < p.K) ? a[m * p.lda + k] : 0.0f;
+            }
+            if (NN) {
+                uint kk = lid / 16, nq = (lid % 16) * 4;
+                uint k = k0 + kk;
+                for (uint q = 0; q < 4; q++) {
+                    uint n = n0 + nq + q;
+                    Bs[kk][nq + q] = (n < p.N && k < p.K) ? b[k * p.ldb + n] : 0.0f;
+                }
+            } else {
+                uint n = n0 + r;
+                for (uint q = 0; q < 4; q++) {
+                    uint k = k0 + kq + q;
+                    Bs[kq + q][r] = (n < p.N && k < p.K) ? b[n * p.ldb + k] : 0.0f;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint kl = min((uint)BK, p.K - k0);
+        for (uint kk = 0; kk < kl; kk++) {
+            float av[4], bv[4];
+            for (uint i = 0; i < 4; i++) av[i] = As[kk][ty + 16 * i];
+            for (uint j = 0; j < 4; j++) bv[j] = Bs[kk][tx + 16 * j];
+            for (uint i = 0; i < 4; i++)
+                for (uint j = 0; j < 4; j++) acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float *c = C + p.coff + zb * p.c_zb + zi * p.c_zh;
+    device const float *rr = R + p.roff + zb * p.r_zb + zi * p.c_zh;
+    for (uint i = 0; i < 4; i++) {
+        uint m = m0 + ty + 16 * i;
+        if (m >= p.M) continue;
+        for (uint j = 0; j < 4; j++) {
+            uint n = n0 + tx + 16 * j;
+            if (n >= p.N) continue;
+            float v = acc[i][j];
+            if (q8) v = fma(v, scale[n], (p.flags & G_BIAS) ? bias[n] : 0.0f);
+            if (p.flags & (G_SWL | G_SWR)) v = swoosh_at(v, (m % p.rpp) * p.N + n, p.rpp * p.N, p.blk, (p.flags & G_SWL) != 0);
+            if (p.flags & G_RESID) v = rr[m * p.ldc + n] + v;
+            c[m * p.ldc + n] = v;
+        }
+    }
+}
+
+kernel void gemm_nt(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],
+                    device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],
+                    device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]],
+                    uint3 tg [[threadgroup_position_in_grid]], uint3 tid3 [[thread_position_in_threadgroup]]) {
+    threadgroup float As[BK][BM];
+    threadgroup float Bs[BK][BN];
+    gemm_body<false>(A, B, bias, scale, C, R, p, tg, tid3.xy, As, Bs);
+}
+
+kernel void gemm_nn(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],
+                    device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],
+                    device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]],
+                    uint3 tg [[threadgroup_position_in_grid]], uint3 tid3 [[thread_position_in_threadgroup]]) {
+    threadgroup float As[BK][BM];
+    threadgroup float Bs[BK][BN];
+    gemm_body<true>(A, B, bias, scale, C, R, p, tg, tid3.xy, As, Bs);
+}
+
+// ----------------------------------------------------------------------------------------------- rows
+// The sum of 16 NEON lane sums (lanes 0..15 of the simdgroup) as vaddvq_f32(s0 + s1 + (s2 + s3)) adds them.
+static inline float lanes_sum(float s) {
+    float v[16];
+    for (ushort l = 0; l < 16; l++) v[l] = simd_shuffle(s, l);
+    float l0 = (v[0] + v[4]) + (v[8] + v[12]);
+    float l1 = (v[1] + v[5]) + (v[9] + v[13]);
+    float l2 = (v[2] + v[6]) + (v[10] + v[14]);
+    float l3 = (v[3] + v[7]) + (v[11] + v[15]);
+    return (l0 + l1) + (l2 + l3);
+}
+
+// Attention weights: scores (rows of t, per piece and head) plus the positional terms, then softmax per row
+// (dam.encoder `attn_weights`, dam.num `softmax`). One simdgroup per row.
+// p: t, heads, pd, w (row width of y), qdim
+kernel void attn_softmax(device float *sc [[buffer(0)]], device const float *y [[buffer(1)]],
+                         device const float *pp [[buffer(2)]], constant uint *p [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint t = p[0], h = p[1], pd = p[2], w = p[3], qdim = p[4];
+    uint b = row / (h * t), rem = row % (h * t);
+    uint hh = rem / t, i = rem % t;
+    device float *s = sc + (ulong)row * t;
+    device const float *pq = y + (ulong)(b * t + i) * w + 2 * qdim + hh * pd;
+    uint n0 = t - 1 - i;
+    float m = -FLT_MAX;
+    for (uint j = lane; j < t; j += 32) {
+        float v = s[j];
+        for (uint c = 0; c < pd; c++) v = v + pq[c] * pp[(n0 + j) * h * pd + hh * pd + c];
+        s[j] = v;
+        m = v > m ? v : m;
+    }
+    m = simd_max(m);
+    simdgroup_barrier(mem_flags::mem_device);
+    uint n16 = t / 16 * 16;
+    float acc = 0.0f;
+    if (lane < 16) {
+        for (uint j = lane; j < n16; j += 16) {
+            float e = neon_exp2(maxf((s[j] - m) * LOG2_E, -126.0f));
+            s[j] = e;
+            acc = acc + e;
+        }
+    }
+    float sum = lanes_sum(acc);
+    float inv = 0.0f;
+    if (lane == 0) {
+        for (uint j = n16; j < t; j++) {
+            float e = d_exp(s[j] - m);
+            s[j] = e;
+            sum = sum + e;
+        }
+        inv = 1.0f / sum;
+    }
+    inv = simd_broadcast(inv, 0);
+    simdgroup_barrier(mem_flags::mem_device);
+    for (uint j = lane; j < t; j += 32) s[j] = s[j] * inv;
+}
+
+// BiasNorm per row of d: x * scale / sqrt(mean((x - bias)^2)). p: d, scale bits
+kernel void bias_norm(device float *x [[buffer(0)]], device const float *bias [[buffer(1)]], constant uint *p [[buffer(2)]],
+                      uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint d = p[0];
+    float scale = as_type<float>(p[1]);
+    device float *r = x + (ulong)row * d;
+    uint n16 = d / 16 * 16;
+    float acc = 0.0f;
+    if (lane < 16) {
+        for (uint c = lane; c < n16; c += 16) {
+            float dd = r[c] - bias[c];
+            acc = fma(dd, dd, acc);
+        }
+    }
+    float sum = lanes_sum(acc);
+    float s = 0.0f;
+    if (lane == 0) {
+        for (uint c = n16; c < d; c++) {
+            float dd = r[c] - bias[c];
+            sum = sum + dd * dd;
+        }
+        float ms = sum * (1.0f / float(d));
+        s = scale / sqrt(ms);
+    }
+    s = simd_broadcast(s, 0);
+    for (uint c = lane; c < d; c += 32) r[c] = r[c] * s;
+}
+
+// ----------------------------------------------------------------------------------------------- element-wise
+// x = orig + (x - orig) * scale[c]. p: n, d
+kernel void bypass(device float *x [[buffer(0)]], device const float *orig [[buffer(1)]], device const float *sc [[buffer(2)]],
+                   constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    float o = orig[i];
+    x[i] = o + (x[i] - o) * sc[i % p[1]];
+}
+
+// x[r][c] += v[c]. p: n, d
+kernel void add_row(device float *x [[buffer(0)]], device const float *v [[buffer(1)]], constant uint *p [[buffer(2)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    x[i] = x[i] + v[i % p[1]];
+}
+
+// dst (rows x dd) = the first min(sd, dd) columns of src (rows x sd), zeros after. p: rows, sd, dd
+kernel void widen(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]], constant uint *p [[buffer(2)]],
+                  uint i [[thread_position_in_grid]]) {
+    uint dd = p[2];
+    if (i >= p[0] * dd) return;
+    uint r = i / dd, c = i % dd;
+    dst[i] = c < p[1] ? src[r * p[1] + c] : 0.0f;
+}
+
+// dst[r][o + c - a] = src[r][c] for c in a..b. p: rows, sd, a, b, od, o
+kernel void copy_cols(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]], constant uint *p [[buffer(2)]],
+                      uint i [[thread_position_in_grid]]) {
+    uint cols = p[3] - p[2];
+    if (i >= p[0] * cols) return;
+    uint r = i / cols, c = i % cols;
+    dst[r * p[4] + p[5] + c] = src[r * p[1] + p[2] + c];
+}
+
+// SimpleDownsample per piece: out[i] = sum_k w[k] x[min(i ds + k, t - 1)]. p: pieces, t, dt, d, ds
+kernel void downsample(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], device const float *w [[buffer(2)]],
+                       constant uint *p [[buffer(3)]], uint g [[thread_position_in_grid]]) {
+    uint t = p[1], dt = p[2], d = p[3], ds = p[4];
+    if (g >= p[0] * dt * d) return;
+    uint c = g % d, i = (g / d) % dt, b = g / (d * dt);
+    float acc = 0.0f;
+    for (uint k = 0; k < ds; k++) {
+        uint s = min(i * ds + k, t - 1);
+        acc = acc + w[k] * x[(b * t + s) * d + c];
+    }
+    out[g] = acc;
+}
+
+// x = x + (y[i / ds] - x) * comb[c] (the stack's upsampled output combined with its input). p: pieces, t, dt, d, ds
+kernel void up_combine(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], device const float *comb [[buffer(2)]],
+                       constant uint *p [[buffer(3)]], uint g [[thread_position_in_grid]]) {
+    uint t = p[1], dt = p[2], d = p[3], ds = p[4];
+    if (g >= p[0] * t * d) return;
+    uint c = g % d, i = (g / d) % t, b = g / (d * t);
+    float o = x[g];
+    x[g] = o + (y[(b * dt + i / ds) * d + c] - o) * comb[c];
+}
+
+// xs[r][c] = z[r][hid + c] * tanh(z[r][c]). p: n (rows * hid), hid
+kernel void nonlin_in(device const float *z [[buffer(0)]], device float *xs [[buffer(1)]], constant uint *p [[buffer(2)]],
+                      uint g [[thread_position_in_grid]]) {
+    uint hid = p[1];
+    if (g >= p[0]) return;
+    uint r = g / hid, c = g % hid;
+    xs[g] = z[r * 3 * hid + hid + c] * d_tanh(z[r * 3 * hid + c]);
+}
+
+// o[r][c] *= z[r][2 hid + c]. p: n, hid
+kernel void nonlin_out(device float *o [[buffer(0)]], device const float *z [[buffer(1)]], constant uint *p [[buffer(2)]],
+                       uint g [[thread_position_in_grid]]) {
+    uint hid = p[1];
+    if (g >= p[0]) return;
+    uint r = g / hid, c = g % hid;
+    o[g] = o[g] * z[r * 3 * hid + 2 * hid + c];
+}
+
+// g[r][c] = z[r][c] * sigmoid(z[r][d + c]). p: n, d
+kernel void glu(device const float *z [[buffer(0)]], device float *gt [[buffer(1)]], constant uint *p [[buffer(2)]],
+                uint g [[thread_position_in_grid]]) {
+    uint d = p[1];
+    if (g >= p[0]) return;
+    uint r = g / d, c = g % d;
+    gt[g] = z[r * 2 * d + c] * d_sigmoid(z[r * 2 * d + d + c]);
+}
+
+// The convolution module's depthwise part, full context, then SwooshR (dam.encoder `conv_add`).
+// bufs: gated input (pieces x t x d), out, causal_w (half x d), causal_b, chunk_w (k x d), chunk_b, scale (2k x d)
+// p: pieces, t, d, k
+kernel void conv_dw(device const float *gt [[buffer(0)]], device float *yo [[buffer(1)]], device const float *cw [[buffer(2)]],
+                    device const float *cb [[buffer(3)]], device const float *kw [[buffer(4)]], device const float *kb [[buffer(5)]],
+                    device const float *sc [[buffer(6)]], constant uint *p [[buffer(7)]], uint g [[thread_position_in_grid]]) {
+    uint t = p[1], d = p[2], k = p[3];
+    if (g >= p[0] * t * d) return;
+    uint c = g % d, i = (g / d) % t, b = g / (d * t);
+    device const float *x = gt + (ulong)b * t * d;
+    uint lp = k / 2, nh = lp + 1;
+    float y = cb[c];
+    for (uint u = 0; u < nh; u++) {
+        uint pr = i + u;
+        float v = pr >= lp ? x[(pr - lp) * d + c] : 0.0f;
+        y = y + cw[u * d + c] * v;
+    }
+    uint u0 = lp > i ? lp - i : 0;
+    uint u1 = min(k, t + lp - i);
+    float bb = kb[c];
+    for (uint u = u0; u < u1; u++) bb = bb + kw[u * d + c] * x[(i + u - lp) * d + c];
+    bool has_l = t < k ? true : i < k;
+    bool has_r = t < k ? true : i >= t - k;
+    uint rj = t < k ? k - t + i : (i >= t - k ? i - (t - k) : 0);
+    float sl = has_l ? sc[i * d + c] : 0.0f;
+    float sr = has_r ? sc[(k + rj) * d + c] : 0.0f;
+    if (has_l && has_r) y = y + bb * (1.0f + sl + sr);
+    else if (has_l) y = y + bb * (1.0f + sl);
+    else if (has_r) y = y + bb * (1.0f + sr);
+    else y = y + bb;
+    yo[g] = swoosh_at(y, i * d + c, t * d, 64 * d, false);
+}
+
+// ----------------------------------------------------------------------------------------------- front end
+// 3x3 convolution of channels-last images (per piece t x f x cin) as dam.encoder `conv3`: per output one fused
+// chain over taps (tap-major, zeros outside), then SwooshR in the CPU path's blocks; `pad` zero rows each side.
+// bufs: x, w (n x 9 cin, tap-major), bias, out. p: pieces, t, f, cin, st, sf, pf, to, fo, n, pad, blk
+kernel void conv3(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *bias [[buffer(2)]],
+                  device float *out [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[thread_position_in_grid]]) {
+    uint t = p[1], f = p[2], cin = p[3], st = p[4], sf = p[5], pf = p[6], to = p[7], fo = p[8], n = p[9], pad = p[10], blk = p[11];
+    uint per = (to + 2 * pad) * fo * n;
+    if (g >= p[0] * per) return;
+    uint b = g / per, q = g % per;
+    uint co = q % n, j = (q / n) % fo, ro = q / (n * fo);
+    if (ro < pad || ro >= pad + to) {
+        out[g] = 0.0f;
+        return;
+    }
+    uint i = ro - pad;
+    device const float *xb = x + (ulong)b * t * f * cin;
+    device const float *wr = w + co * 9 * cin;
+    float acc = bias[co];
+    for (uint a = 0; a < 3; a++) {
+        for (uint bb = 0; bb < 3; bb++) {
+            uint tt = i * st + a;
+            int ff = int(j * sf + bb) - int(pf);
+            bool ok = ff >= 0 && uint(ff) < f;
+            for (uint ci = 0; ci < cin; ci++) {
+                float v = ok ? xb[(tt * f + uint(ff)) * cin + ci] : 0.0f;
+                acc = fma(v, wr[(a * 3 + bb) * cin + ci], acc);
+            }
+        }
+    }
+    out[g] = swoosh_at(acc, (i * fo + j) * n + co, to * fo * n, blk, false);
+}
+
+// ConvNeXt depthwise 7x7 over rows (per piece (t + 6) x 19 x 128) giving t rows (dam.encoder `convnext`).
+// bufs: rows, w (49 x 128), bias, out. p: pieces, t
+kernel void convnext_dw(device const float *rows [[buffer(0)]], device const float *w [[buffer(1)]], device const float *bias [[buffer(2)]],
+                        device float *out [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[thread_position_in_grid]]) {
+    const uint FW = 19, C3 = 128, row = FW * C3;
+    uint t = p[1];
+    if (g >= p[0] * t * row) return;
+    uint c = g % C3, f = (g / C3) % FW, i = (g / row) % t, b = g / (row * t);
+    device const float *x = rows + (ulong)b * (t + 6) * row;
+    float y = bias[c];
+    uint f0 = f < 3 ? 3 - f : 0;
+    uint f1 = min(7u, FW + 3 - f);
+    for (uint dt = 0; dt < 7; dt++) {
+        for (uint df = f0; df < f1; df++) {
+            uint ff = f + df - 3;
+            y = y + w[(dt * 7 + df) * C3 + c] * x[(i + dt) * row + ff * C3 + c];
+        }
+    }
+    out[g] = y;
+}

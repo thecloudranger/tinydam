@@ -1,6 +1,6 @@
-/// The recognizer: model file -> encoder, decoder, pieces, languages; audio -> text. Phase 1 cuts the audio into
-/// fixed 20 s pieces and decodes each on the CPU. The stages meet at plain f32 buffers (features, encoder output,
-/// tokens) so another backend can replace the encoder or the decoder.
+/// The recognizer: model file -> encoder, decoder, pieces, languages; audio -> text. The audio is cut into fixed
+/// 20 s pieces. On the CPU each piece is encoded and decoded in turn; on the GPU (dam.gencoder) pieces of equal
+/// length are encoded in batches. The stages meet at plain f32 buffers (features, encoder output, tokens).
 namespace dam.asr
 
 pub const SAMPLE_RATE: u64 = 16000
@@ -8,7 +8,9 @@ pub const SAMPLE_RATE: u64 = 16000
 pub const PIECE: u64 = 320_000
 
 pub struct Model {
-    encoder: dam.encoder.Encoder
+    /// one encoder (the other list empty): a borrow of an element, never a copy of the weights
+    cpu: Vec<dam.encoder.Encoder>
+    gpu: Vec<dam.gencoder.GEncoder>
     decoder: dam.decoder.Decoder
     pieces: Vec<str>
     langs: Vec<dam.text.Lang>
@@ -18,15 +20,30 @@ pub struct BadLang {
     what: str
 }
 
-pub fn load(move bytes: Vec<u8>) -> Model fails { dam.tzf.BadModel } {
+priv fn parse(move bytes: Vec<u8>) -> dam.tzf.Tzf fails { dam.tzf.BadModel } {
     let z = dam.tzf.parse(move bytes)?
     if z.text_of("arch") is .Some(_) || z.cfg.contains("arch") {
         fail dam.tzf.BadModel { what: "model file: Zapformer models are not supported yet" }
     }
+    z
+}
+
+/// The model for the CPU path.
+pub fn load(move bytes: Vec<u8>) -> Model fails { dam.tzf.BadModel } {
+    let z = parse(move bytes)?
     let encoder = dam.encoder.load(z)?
     let decoder = dam.decoder.load(z)?
     let langs = dam.text.langs(z)?
-    Model { encoder, decoder, pieces: z.pieces.clone(), langs }
+    Model { cpu: [encoder], gpu: [], decoder, pieces: z.pieces.clone(), langs }
+}
+
+/// The model with its encoder on the GPU.
+pub fn load_gpu(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    let z = parse(move bytes)?
+    let encoder = dam.gencoder.load(z)?
+    let decoder = dam.decoder.load(z)?
+    let langs = dam.text.langs(z)?
+    Model { cpu: [], gpu: [encoder], decoder, pieces: z.pieces.clone(), langs }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -58,28 +75,28 @@ pub fn features(x: [f32]) -> (Vec<f32>, u64) needs { dam.num.Libm } {
     (fb.frames(x, t), t)
 }
 
-/// Tokens of one piece of audio (model.rs `Model::full` with beam 1): none for under 16 feature frames.
+/// Tokens of one piece of audio on the CPU (model.rs `Model::full` with beam 1): none for under 16 feature frames.
 pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
     let (feats, t) = features(x)
     if t < 16 {
         return []
     }
-    let (enc, te) = m.encoder.encode(feats, t, lang)
-    m.decoder.greedy(enc, te, lang)
+    if m.cpu.is_empty() {
+        return []
+    }
+    let (out, te) = m.cpu[0].encode(feats, t, lang)
+    m.decoder.greedy(out, te, lang)
 }
 
-/// The text of a recording: 20 s pieces, each decoded; words joined with spaces, a capital after a sentence end,
-/// quotes paired per piece, a full stop at the end if the model wrote none.
-pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.num.Libm } {
+/// The text from each piece's tokens: words joined with spaces, a capital after a sentence end, quotes paired per
+/// piece, a full stop at the end if the model wrote none.
+pub fn Model.text(m: Model, toks: Vec<Vec<dam.decoder.Token>>, lang: u64) -> str {
     let li = m.langs[lang]
-    let n = (audio.len() + PIECE - 1) / PIECE
+    let n = toks.len()
     let all: Vec<str> = []
     let ended = true
     for p in 0..n {
-        let a = p * PIECE
-        let b = std.num.min(a + PIECE, audio.len())
-        let toks = m.piece_tokens(audio[a..b], lang)
-        let ws = dam.text.words(m.pieces, toks)
+        let ws = dam.text.words(m.pieces, toks[p])
         if ws.is_empty() {
             continue
         }
@@ -99,4 +116,134 @@ pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.nu
         }
     }
     std.text.join(all, " ")
+}
+
+priv fn piece_count(n: u64) -> u64 {
+    (n + PIECE - 1) / PIECE
+}
+
+/// The text of a recording on the CPU.
+pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.num.Libm } {
+    let toks: Vec<Vec<dam.decoder.Token>> = []
+    for p in 0..piece_count(audio.len()) {
+        let a = p * PIECE
+        let b = std.num.min(a + PIECE, audio.len())
+        toks.push(m.piece_tokens(audio[a..b], lang))
+    }
+    m.text(toks, lang)
+}
+
+/// Time spent per stage (ns), for TINYDAM_TIMES.
+pub struct Times {
+    fbank: u64
+    encode_wait: u64
+    readback: u64
+    decode: u64
+    gpu: f64
+    batches: u64
+}
+
+pub fn Times.new() -> Times {
+    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0 }
+}
+
+/// Pieces a..b of the audio as one GPU batch (all of the same length, at least 16 frames): their features into
+/// one buffer, encoded; returns the joiner projections per piece.
+priv fn gpu_batch(e: dam.gencoder.GEncoder, mut r: dam.gencoder.Run, audio: [f32], a: u64, b: u64, lang: u64, mut tm: Times) -> Vec<Vec<f32>> needs { dam.num.Libm, dam.gpu.Metal } {
+    let nb = b - a
+    let first = a * PIECE
+    let len = std.num.min(first + PIECE, audio.len()) - first
+    let t = dam.fbank.num_frames(len)
+    let s1 = std.perf.now_ns()
+    let fb = dam.fbank.Fbank.new()
+    let feats = r.take(nb * t * dam.fbank.BINS)
+    for p in a..b {
+        let x0 = p * PIECE
+        let f = fb.frames(audio[x0..x0 + len], t)
+        feats.put((p - a) * t * dam.fbank.BINS, f)
+    }
+    let s2 = std.perf.now_ns()
+    let (ep, enc, te) = e.encode(mut r, feats, nb, t, lang)
+    dam.gpu.Metal.commit()
+    tm.gpu = tm.gpu + dam.gpu.Metal.wait()
+    let s3 = std.perf.now_ns()
+    let jd = e.joiner_dim()
+    let out: Vec<Vec<f32>> = []
+    for q in 0..nb {
+        out.push(ep.get(q * te * jd, te * jd))
+    }
+    r.done(feats)
+    r.done(ep)
+    r.done(enc)
+    tm.fbank += s2 - s1
+    tm.encode_wait += s3 - s2
+    tm.readback += std.perf.now_ns() - s3
+    tm.batches += 1
+    out
+}
+
+/// The text of a recording with the encoder on the GPU, `batch` pieces per pass.
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal } {
+    if m.gpu.is_empty() {
+        return ""
+    }
+    let e = m.gpu[0]
+    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    let n = piece_count(audio.len())
+    let full = audio.len() / PIECE
+    let jd = e.joiner_dim()
+    let toks: Vec<Vec<dam.decoder.Token>> = []
+    let a: u64 = 0
+    while a < n {
+        let b = if a < full { std.num.min(a + batch, full) } else { n }
+        let len = std.num.min(a * PIECE + PIECE, audio.len()) - a * PIECE
+        if dam.fbank.num_frames(len) < 16 {
+            toks.push([])
+            a = b
+            continue
+        }
+        let eps = gpu_batch(e, mut r, audio, a, b, lang, mut tm)
+        let d0 = std.perf.now_ns()
+        for ep in eps {
+            toks.push(m.decoder.greedy_ep(ep, ep.len() / jd, lang))
+        }
+        tm.decode += std.perf.now_ns() - d0
+        a = b
+    }
+    r.close()
+    m.text(toks, lang)
+}
+
+/// GPU encoder output of the first piece against the CPU's: (max abs difference, values that differ, values).
+pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64, u64) needs { dam.num.Libm, dam.gpu.Metal } {
+    if m.gpu.is_empty() || cpu.cpu.is_empty() {
+        return (0.0f32, 0, 0)
+    }
+    let e = m.gpu[0]
+    let ce = cpu.cpu[0]
+    let len = std.num.min(PIECE, audio.len())
+    let (feats, t) = features(audio[0..len])
+    let (want, _) = ce.encode(feats, t, lang)
+    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    let fb = dam.gpu.from(feats)
+    let (ep, enc, _) = e.encode(mut r, fb, 1, t, lang)
+    dam.gpu.Metal.commit()
+    let _ = dam.gpu.Metal.wait()
+    let got = enc.get(0, want.len())
+    r.done(ep)
+    r.done(enc)
+    r.close()
+    fb.release()
+    let mx = 0.0f32
+    let diff: u64 = 0
+    for i in 0..want.len() {
+        let d = std.f32.abs(want[i] - got[i])
+        if d > mx {
+            mx = d
+        }
+        if want[i].to_bits() != got[i].to_bits() {
+            diff += 1
+        }
+    }
+    (mx, diff, want.len())
 }

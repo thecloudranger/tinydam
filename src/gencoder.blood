@@ -1,0 +1,702 @@
+/// The Zipformer2 encoder on the GPU: the same model and the same arithmetic as dam.encoder, in the same order per
+/// value, over a batch of pieces of equal length at once (rows of all pieces one after the other). The joiner's
+/// encoder projection runs here too, so a batch comes back as the decoder's input.
+namespace dam.gencoder
+
+
+/// Kernel numbers (pipelines) of src/metal/kernels.metal.
+@derive(Copy)
+pub struct Ks {
+    gemm_nt: i32
+    gemm_nn: i32
+    attn_softmax: i32
+    bias_norm: i32
+    bypass: i32
+    add_row: i32
+    widen: i32
+    copy_cols: i32
+    downsample: i32
+    up_combine: i32
+    nonlin_in: i32
+    nonlin_out: i32
+    glu: i32
+    conv_dw: i32
+    conv3: i32
+    convnext_dw: i32
+}
+
+/// A Linear: weights n x k (row-major), bias (or none). `q8`: also int8 codes and row scales, for few rows.
+pub struct GLin {
+    n: u64
+    k: u64
+    w: dam.gpu.Buf
+    b: dam.gpu.Buf
+    bias: bool
+    q8: bool
+    codes: dam.gpu.Buf
+    s: dam.gpu.Buf
+}
+
+pub struct GConv {
+    inp: GLin
+    out: GLin
+    causal_w: dam.gpu.Buf
+    causal_b: dam.gpu.Buf
+    chunk_w: dam.gpu.Buf
+    chunk_b: dam.gpu.Buf
+    scale: dam.gpu.Buf
+    dim: u64
+    kernel: u64
+}
+
+pub struct GLayer {
+    attn_in: GLin
+    attn_pos: GLin
+    heads: u64
+    qd: u64
+    pd: u64
+    ff1_in: GLin
+    ff1_out: GLin
+    ff2_in: GLin
+    ff2_out: GLin
+    ff3_in: GLin
+    ff3_out: GLin
+    nl_in: GLin
+    nl_out: GLin
+    hid: u64
+    sa1_in: GLin
+    sa1_out: GLin
+    sa2_in: GLin
+    sa2_out: GLin
+    conv1: GConv
+    conv2: GConv
+    norm_b: dam.gpu.Buf
+    norm_s: f32
+    bypass: dam.gpu.Buf
+    bypass_mid: dam.gpu.Buf
+}
+
+pub struct GStack {
+    layers: Vec<GLayer>
+    dim: u64
+    ds: u64
+    down: dam.gpu.Buf
+    combine: dam.gpu.Buf
+}
+
+pub struct GEncoder {
+    c0: GLin
+    c1: GLin
+    c2: GLin
+    dw_w: dam.gpu.Buf
+    dw_b: dam.gpu.Buf
+    pw1: GLin
+    pw2: GLin
+    out: GLin
+    norm_b: dam.gpu.Buf
+    norm_s: f32
+    stacks: Vec<GStack>
+    out_down: dam.gpu.Buf
+    n_down: u64
+    lang_vec: Vec<dam.gpu.Buf>
+    pos_dim: u64
+    d0: u64
+    j_enc: GLin
+}
+
+/// GPU buffers kept for reuse while a recording is transcribed, and the positional encodings per length.
+pub struct Run {
+    ks: Ks
+    bufs: Vec<dam.gpu.Buf>
+    busy: Vec<bool>
+    pe_t: Vec<u64>
+    pe: Vec<dam.gpu.Buf>
+}
+
+// ------------------------------------------------------------------------------------------- loading
+
+priv fn kn(name: str) -> i32 needs { dam.gpu.Metal } {
+    dam.gpu.Metal.kernel(name)
+}
+
+pub fn kernels() -> Ks needs { dam.gpu.Metal } {
+    Ks {
+        gemm_nt: kn("gemm_nt"),
+        gemm_nn: kn("gemm_nn"),
+        attn_softmax: kn("attn_softmax"),
+        bias_norm: kn("bias_norm"),
+        bypass: kn("bypass"),
+        add_row: kn("add_row"),
+        widen: kn("widen"),
+        copy_cols: kn("copy_cols"),
+        downsample: kn("downsample"),
+        up_combine: kn("up_combine"),
+        nonlin_in: kn("nonlin_in"),
+        nonlin_out: kn("nonlin_out"),
+        glu: kn("glu"),
+        conv_dw: kn("conv_dw"),
+        conv3: kn("conv3"),
+        convnext_dw: kn("convnext_dw"),
+    }
+}
+
+pub fn Ks.all_found(k: Ks) -> bool {
+    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw]
+    for x in v {
+        if x < 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Run.new(ks: Ks) -> Run {
+    Run { ks, bufs: [], busy: [], pe_t: [], pe: [] }
+}
+
+/// Every buffer of the run back to the system.
+pub fn Run.close(r: Run) needs { dam.gpu.Metal } {
+    for b in r.bufs {
+        b.release()
+    }
+    for b in r.pe {
+        b.release()
+    }
+}
+
+priv fn glin(w: [f32], n: u64, k: u64, b: [f32]) -> GLin needs { dam.gpu.Metal } {
+    let wb = dam.gpu.from(w)
+    let bias = !b.is_empty()
+    let bb = if bias { dam.gpu.from(b) } else { wb }
+    GLin { n, k, w: wb, b: bb, bias, q8: false, codes: wb, s: wb }
+}
+
+priv fn load_lin(z: dam.tzf.Tzf, name: str, bias: bool) -> GLin needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    let wn = "${name}.weight"
+    let n = z.dims(wn)?[0]
+    let w = z.values(wn)?
+    let k = w.len() / n
+    let b: Vec<f32> = if bias { z.vec("${name}.bias", n)? } else { [] }
+    glin(w, n, k, b)
+}
+
+priv fn load_conv3(z: dam.tzf.Tzf, name: str, cout: u64, cin: u64) -> GLin needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    let kk = 9 * cin
+    let v = z.vec("${name}.weight", cout * kk)?
+    let pv: Vec<f32> = Vec.filled(cout * kk, 0.0f32)
+    for i in 0..cout * kk {
+        let p = i % kk
+        pv[i] = v[(i / kk) * kk + (p % cin) * 9 + p / cin]
+    }
+    glin(pv, cout, kk, z.vec("${name}.bias", cout)?)
+}
+
+priv fn load_conv(z: dam.tzf.Tzf, p: str, dim: u64, kernel: u64) -> GConv needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    let half = kernel / 2 + 1
+    let sc = z.vec("${p}.depthwise_conv.chunkwise_conv_scale", 2 * dim * kernel)?
+    let scale = dam.encoder.transpose(sc[0..dim * kernel], dim, kernel)
+    let right = dam.encoder.transpose(sc[dim * kernel..2 * dim * kernel], dim, kernel)
+    for v in right {
+        scale.push(v)
+    }
+    GConv {
+        inp: load_lin(z, "${p}.in_proj", true)?,
+        out: load_lin(z, "${p}.out_proj", true)?,
+        causal_w: dam.gpu.from(dam.encoder.transpose(z.vec("${p}.depthwise_conv.causal_conv.weight", dim * half)?, dim, half)),
+        causal_b: dam.gpu.from(z.vec("${p}.depthwise_conv.causal_conv.bias", dim)?),
+        chunk_w: dam.gpu.from(dam.encoder.transpose(z.vec("${p}.depthwise_conv.chunkwise_conv.weight", dim * kernel)?, dim, kernel)),
+        chunk_b: dam.gpu.from(z.vec("${p}.depthwise_conv.chunkwise_conv.bias", dim)?),
+        scale: dam.gpu.from(scale),
+        dim,
+        kernel,
+    }
+}
+
+/// The encoder's weights on the GPU (dam.encoder `load`, plus the joiner's encoder projection).
+pub fn load(z: dam.tzf.Tzf) -> GEncoder needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+    let ns = z.setting("n_stacks", 1, 16)?
+    let pos_dim = z.setting("pos_dim", 2, 1024)?
+    let stacks: Vec<GStack> = []
+    for s in 0..ns {
+        let dim = z.setting("encoder_dim.$s", 4, 4096)?
+        let nl = z.setting("num_encoder_layers.$s", 1, 64)?
+        let ds = z.setting("downsampling_factor.$s", 1, 64)?
+        let heads = z.setting("num_heads.$s", 1, 64)?
+        let qd = z.setting("query_head_dim.$s", 1, 1024)?
+        let pd = z.setting("pos_head_dim.$s", 1, 1024)?
+        let kernel = z.setting("cnn_module_kernel.$s", 1, 255)?
+        let base = if ds == 1 { "encoder.encoders.$s" } else { "encoder.encoders.${s}.encoder" }
+        let layers: Vec<GLayer> = []
+        for l in 0..nl {
+            let p = "${base}.layers.$l"
+            layers.push(GLayer {
+                attn_in: load_lin(z, "${p}.self_attn_weights.in_proj", true)?,
+                attn_pos: load_lin(z, "${p}.self_attn_weights.linear_pos", false)?,
+                heads,
+                qd,
+                pd,
+                ff1_in: load_lin(z, "${p}.feed_forward1.in_proj", true)?,
+                ff1_out: load_lin(z, "${p}.feed_forward1.out_proj", true)?,
+                ff2_in: load_lin(z, "${p}.feed_forward2.in_proj", true)?,
+                ff2_out: load_lin(z, "${p}.feed_forward2.out_proj", true)?,
+                ff3_in: load_lin(z, "${p}.feed_forward3.in_proj", true)?,
+                ff3_out: load_lin(z, "${p}.feed_forward3.out_proj", true)?,
+                nl_in: load_lin(z, "${p}.nonlin_attention.in_proj", true)?,
+                nl_out: load_lin(z, "${p}.nonlin_attention.out_proj", true)?,
+                hid: 3 * dim / 4,
+                sa1_in: load_lin(z, "${p}.self_attn1.in_proj", true)?,
+                sa1_out: load_lin(z, "${p}.self_attn1.out_proj", true)?,
+                sa2_in: load_lin(z, "${p}.self_attn2.in_proj", true)?,
+                sa2_out: load_lin(z, "${p}.self_attn2.out_proj", true)?,
+                conv1: load_conv(z, "${p}.conv_module1", dim, kernel)?,
+                conv2: load_conv(z, "${p}.conv_module2", dim, kernel)?,
+                norm_b: dam.gpu.from(z.vec("${p}.norm.bias", dim)?),
+                norm_s: dam.num.exp(z.scalar("${p}.norm.log_scale")?),
+                bypass: dam.gpu.from(z.vec("${p}.bypass.bypass_scale", dim)?),
+                bypass_mid: dam.gpu.from(z.vec("${p}.bypass_mid.bypass_scale", dim)?),
+            })
+        }
+        let one: Vec<f32> = [1.0f32]
+        let down = if ds == 1 { dam.gpu.from(one) } else { dam.gpu.from(dam.num.softmax_vec(z.vec("encoder.encoders.${s}.downsample.bias", ds)?)) }
+        let combine = if ds == 1 { dam.gpu.from(one) } else { dam.gpu.from(z.vec("encoder.encoders.${s}.out_combiner.bypass_scale", dim)?) }
+        stacks.push(GStack { layers, dim, ds, down, combine })
+    }
+    let d0 = stacks[0].dim
+    let od = dam.num.softmax_vec(z.values("encoder.downsample_output.bias")?)
+    let fw = dam.encoder.FW
+    let c3 = dam.encoder.C3
+    let ok = fw * c3
+    let on = "encoder_embed.out.weight"
+    if !z.per_row(on, ok) {
+        fail dam.tzf.BadModel { what: "model file: encoder_embed.out is not int8 rows" }
+    }
+    let (q, qs) = z.row_codes(on)?
+    // `out` takes (f, c) columns; many rows multiply the widened weights, few the codes (dam.linear QuantF)
+    let pq: Vec<f32> = Vec.filled(d0 * ok, 0.0f32)
+    let pw: Vec<f32> = Vec.filled(d0 * ok, 0.0f32)
+    for i in 0..d0 * ok {
+        let p = i % ok
+        let r = i / ok
+        let v = q[r * ok + (p % c3) * fw + p / c3]
+        pq[i] = v
+        pw[i] = v * qs[r]
+    }
+    let out = glin(pw, d0, ok, z.vec("encoder_embed.out.bias", d0)?)
+    out.q8 = true
+    out.codes = dam.gpu.from(pq)
+    out.s = dam.gpu.from(qs)
+    let n = z.setting("n_langs", 1, 256)?
+    let le = z.values("lang_embed.weight")?
+    if le.len() < n * d0 {
+        fail dam.tzf.BadModel { what: "model file: lang_embed has an unexpected shape" }
+    }
+    let lang_vec: Vec<dam.gpu.Buf> = []
+    for k in 0..n {
+        lang_vec.push(dam.gpu.from(le[k * d0..(k + 1) * d0]))
+    }
+    GEncoder {
+        c0: load_conv3(z, "encoder_embed.conv.0", 8, 1)?,
+        c1: load_conv3(z, "encoder_embed.conv.4", 32, 8)?,
+        c2: load_conv3(z, "encoder_embed.conv.7", c3, 32)?,
+        dw_w: dam.gpu.from(dam.encoder.transpose(z.vec("encoder_embed.convnext.depthwise_conv.weight", c3 * 49)?, c3, 49)),
+        dw_b: dam.gpu.from(z.vec("encoder_embed.convnext.depthwise_conv.bias", c3)?),
+        pw1: load_lin(z, "encoder_embed.convnext.pointwise_conv1", true)?,
+        pw2: load_lin(z, "encoder_embed.convnext.pointwise_conv2", true)?,
+        out,
+        norm_b: dam.gpu.from(z.vec("encoder_embed.out_norm.bias", d0)?),
+        norm_s: dam.num.exp(z.scalar("encoder_embed.out_norm.log_scale")?),
+        stacks,
+        out_down: dam.gpu.from(od),
+        n_down: od.len(),
+        lang_vec,
+        pos_dim,
+        d0,
+        j_enc: load_lin(z, "joiner.encoder_proj", true)?,
+    }
+}
+
+// ------------------------------------------------------------------------------------------- buffers
+
+/// A free buffer of at least n floats (the smallest that fits), or a new one.
+priv fn take(mut r: Run, n: u64) -> dam.gpu.Buf needs { dam.gpu.Metal } {
+    let best = std.u64.MAX
+    for i in 0..r.bufs.len() {
+        if !r.busy[i] && r.bufs[i].n >= n && (best == std.u64.MAX || r.bufs[i].n < r.bufs[best].n) {
+            best = i
+        }
+    }
+    if best != std.u64.MAX {
+        r.busy[best] = true
+        return r.bufs[best]
+    }
+    let b = dam.gpu.alloc(n)
+    r.bufs.push(b)
+    r.busy.push(true)
+    b
+}
+
+priv fn give(mut r: Run, b: dam.gpu.Buf) {
+    for i in 0..r.bufs.len() {
+        if r.bufs[i].h == b.h {
+            r.busy[i] = false
+        }
+    }
+}
+
+/// Positional encodings (2t - 1 x pos_dim) for length t, made once.
+priv fn pe_for(mut r: Run, t: u64, pos_dim: u64) -> dam.gpu.Buf needs { dam.gpu.Metal, dam.num.Libm } {
+    for i in 0..r.pe_t.len() {
+        if r.pe_t[i] == t {
+            return r.pe[i]
+        }
+    }
+    let np = 2 * t - 1
+    let pe: Vec<f32> = Vec.filled(np * pos_dim, 0.0f32)
+    for i in 0..np {
+        dam.encoder.rel_pe(i.to_f32() - (t - 1).to_f32(), pos_dim, mut pe, i * pos_dim)
+    }
+    let b = dam.gpu.from(pe)
+    r.pe_t.push(t)
+    r.pe.push(b)
+    b
+}
+
+// ------------------------------------------------------------------------------------------- dispatch
+
+priv fn u(x: u64) -> u32 {
+    x.to_u32()
+}
+
+priv fn groups(n: u64) -> u64 {
+    (n + 255) / 256
+}
+
+/// An element-wise kernel over n threads.
+priv fn ew(k: i32, bufs: [u64], params: [u32], n: u64) needs { dam.gpu.Metal } {
+    dam.gpu.run1(k, bufs, params, groups(n), 256)
+}
+
+/// One GEMM launch; see `GemmP` in kernels.metal.
+pub struct Gm {
+    m: u64
+    n: u64
+    k: u64
+    lda: u64
+    ldb: u64
+    ldc: u64
+    aoff: u64
+    boff: u64
+    coff: u64
+    zb: u64
+    zh: u64
+    a_zb: u64
+    a_zh: u64
+    b_zb: u64
+    b_zh: u64
+    c_zb: u64
+    c_zh: u64
+    flags: u64
+    rpp: u64
+    blk: u64
+    roff: u64
+    r_zb: u64
+}
+
+pub const G_BIAS: u64 = 1
+pub const G_RESID: u64 = 2
+pub const G_Q8: u64 = 4
+pub const G_SWL: u64 = 8
+pub const G_SWR: u64 = 16
+
+priv fn gm(m: u64, n: u64, k: u64) -> Gm {
+    Gm { m, n, k, lda: k, ldb: k, ldc: n, aoff: 0, boff: 0, coff: 0, zb: 1, zh: 1, a_zb: 0, a_zh: 0, b_zb: 0, b_zh: 0, c_zb: 0, c_zh: 0, flags: 0, rpp: m, blk: 1 << 30, roff: 0, r_zb: 0 }
+}
+
+priv fn gemm(r: Run, nn: bool, a: dam.gpu.Buf, b: dam.gpu.Buf, bias: dam.gpu.Buf, scale: dam.gpu.Buf, c: dam.gpu.Buf, res: dam.gpu.Buf, g: Gm) needs { dam.gpu.Metal } {
+    let k = if nn { r.ks.gemm_nn } else { r.ks.gemm_nt }
+    let p: Vec<u32> = [u(g.m), u(g.n), u(g.k), u(g.lda), u(g.ldb), u(g.ldc), u(g.aoff), u(g.boff), u(g.coff), u(g.zh), u(g.a_zb), u(g.a_zh), u(g.b_zb), u(g.b_zh), u(g.c_zb), u(g.c_zh), u(g.flags), u(g.rpp), u(g.blk), u(g.roff), u(g.r_zb)]
+    dam.gpu.run3(k, [a.h, b.h, bias.h, scale.h, c.h, res.h], p, (g.n + 63) / 64, (g.m + 63) / 64, g.zb * g.zh, 16, 16)
+}
+
+/// out = x W^T + b over `rows` rows; `flags` adds SwooshL/R (in blocks of `blk` values of pieces of `rpp` rows)
+/// or out += (out is then also the residual input).
+priv fn lin(r: Run, l: GLin, x: dam.gpu.Buf, rows: u64, out: dam.gpu.Buf, flags: u64, rpp: u64, blk: u64) needs { dam.gpu.Metal } {
+    let g = gm(rows, l.n, l.k)
+    g.flags = flags | (if l.bias { G_BIAS } else { 0 })
+    g.rpp = rpp
+    g.blk = blk
+    gemm(r, false, x, l.w, l.b, l.s, out, out, g)
+}
+
+priv fn lin_new(mut r: Run, l: GLin, x: dam.gpu.Buf, rows: u64) -> dam.gpu.Buf needs { dam.gpu.Metal } {
+    let out = take(mut r, rows * l.n)
+    lin(r, l, x, rows, out, 0, rows, 1 << 30)
+    out
+}
+
+// ------------------------------------------------------------------------------------------- layers
+
+/// x (pieces x t x d) += FF(x).
+priv fn ff_add(mut r: Run, fi: GLin, fo: GLin, x: dam.gpu.Buf, nb: u64, t: u64) needs { dam.gpu.Metal } {
+    let rows = nb * t
+    let h = take(mut r, rows * fi.n)
+    lin(r, fi, x, rows, h, G_SWL, t, dam.encoder.RB * fi.n)
+    lin(r, fo, h, rows, x, G_RESID, rows, 1 << 30)
+    give(mut r, h)
+}
+
+/// Attention weights (pieces x heads x t x t) of x.
+priv fn attn_weights(mut r: Run, l: GLayer, x: dam.gpu.Buf, nb: u64, t: u64, pe: dam.gpu.Buf) -> dam.gpu.Buf needs { dam.gpu.Metal } {
+    let h = l.heads
+    let qd = l.qd
+    let rows = nb * t
+    let y = lin_new(mut r, l.attn_in, x, rows)
+    let w = l.attn_in.n
+    let qdim = h * qd
+    let p = lin_new(mut r, l.attn_pos, pe, 2 * t - 1)
+    let sc = take(mut r, nb * h * t * t)
+    let g = gm(t, t, qd)
+    g.lda = w
+    g.ldb = w
+    g.ldc = t
+    g.boff = qdim
+    g.zb = nb
+    g.zh = h
+    g.a_zb = t * w
+    g.a_zh = qd
+    g.b_zb = t * w
+    g.b_zh = qd
+    g.c_zb = h * t * t
+    g.c_zh = t * t
+    gemm(r, false, y, y, y, y, sc, sc, g)
+    dam.gpu.run1(r.ks.attn_softmax, [sc.h, y.h, p.h], [u(t), u(h), u(l.pd), u(w), u(qdim)], nb * h * t, 32)
+    give(mut r, y)
+    give(mut r, p)
+    sc
+}
+
+/// out (pieces x t x heads*d) = per head, weights (t x t) times v's head columns (v: t x vd per piece).
+priv fn weighted(r: Run, wts: dam.gpu.Buf, heads: u64, wh: u64, nb: u64, t: u64, v: dam.gpu.Buf, vd: u64, d: u64, out: dam.gpu.Buf) needs { dam.gpu.Metal } {
+    let g = gm(t, d, t)
+    g.lda = t
+    g.ldb = vd
+    g.ldc = heads * d
+    g.zb = nb
+    g.zh = heads
+    g.a_zb = wh * t * t
+    g.a_zh = t * t
+    g.b_zb = t * vd
+    g.b_zh = d
+    g.c_zb = t * heads * d
+    g.c_zh = d
+    gemm(r, true, wts, v, v, v, out, out, g)
+}
+
+priv fn sa_add(mut r: Run, si: GLin, so: GLin, heads: u64, wh: u64, x: dam.gpu.Buf, nb: u64, t: u64, wts: dam.gpu.Buf) needs { dam.gpu.Metal } {
+    let rows = nb * t
+    let v = lin_new(mut r, si, x, rows)
+    let o = take(mut r, rows * si.n)
+    weighted(r, wts, heads, wh, nb, t, v, si.n, si.n / heads, o)
+    lin(r, so, o, rows, x, G_RESID, rows, 1 << 30)
+    give(mut r, v)
+    give(mut r, o)
+}
+
+priv fn nonlin_add(mut r: Run, l: GLayer, x: dam.gpu.Buf, nb: u64, t: u64, wts: dam.gpu.Buf) needs { dam.gpu.Metal } {
+    let rows = nb * t
+    let hid = l.hid
+    let z = lin_new(mut r, l.nl_in, x, rows)
+    let xs = take(mut r, rows * hid)
+    ew(r.ks.nonlin_in, [z.h, xs.h], [u(rows * hid), u(hid)], rows * hid)
+    let o = take(mut r, rows * hid)
+    weighted(r, wts, 1, l.heads, nb, t, xs, hid, hid, o)
+    ew(r.ks.nonlin_out, [o.h, z.h], [u(rows * hid), u(hid)], rows * hid)
+    lin(r, l.nl_out, o, rows, x, G_RESID, rows, 1 << 30)
+    give(mut r, z)
+    give(mut r, xs)
+    give(mut r, o)
+}
+
+priv fn conv_add(mut r: Run, cv: GConv, x: dam.gpu.Buf, nb: u64, t: u64) needs { dam.gpu.Metal } {
+    let rows = nb * t
+    let d = cv.dim
+    let z = lin_new(mut r, cv.inp, x, rows)
+    let gt = take(mut r, rows * d)
+    ew(r.ks.glu, [z.h, gt.h], [u(rows * d), u(d)], rows * d)
+    let yo = take(mut r, rows * d)
+    ew(r.ks.conv_dw, [gt.h, yo.h, cv.causal_w.h, cv.causal_b.h, cv.chunk_w.h, cv.chunk_b.h, cv.scale.h], [u(nb), u(t), u(d), u(cv.kernel)], rows * d)
+    lin(r, cv.out, yo, rows, x, G_RESID, rows, 1 << 30)
+    give(mut r, z)
+    give(mut r, gt)
+    give(mut r, yo)
+}
+
+priv fn copy(mut r: Run, x: dam.gpu.Buf, rows: u64, d: u64) -> dam.gpu.Buf needs { dam.gpu.Metal } {
+    let o = take(mut r, rows * d)
+    ew(r.ks.widen, [x.h, o.h], [u(rows), u(d), u(d)], rows * d)
+    o
+}
+
+priv fn layer_forward(mut r: Run, l: GLayer, x: dam.gpu.Buf, nb: u64, t: u64, d: u64, pe: dam.gpu.Buf) needs { dam.gpu.Metal } {
+    let rows = nb * t
+    let orig = copy(mut r, x, rows, d)
+    let w = attn_weights(mut r, l, x, nb, t, pe)
+    ff_add(mut r, l.ff1_in, l.ff1_out, x, nb, t)
+    nonlin_add(mut r, l, x, nb, t, w)
+    sa_add(mut r, l.sa1_in, l.sa1_out, l.heads, l.heads, x, nb, t, w)
+    conv_add(mut r, l.conv1, x, nb, t)
+    ff_add(mut r, l.ff2_in, l.ff2_out, x, nb, t)
+    ew(r.ks.bypass, [x.h, orig.h, l.bypass_mid.h], [u(rows * d), u(d)], rows * d)
+    sa_add(mut r, l.sa2_in, l.sa2_out, l.heads, l.heads, x, nb, t, w)
+    conv_add(mut r, l.conv2, x, nb, t)
+    ff_add(mut r, l.ff3_in, l.ff3_out, x, nb, t)
+    dam.gpu.run1(r.ks.bias_norm, [x.h, l.norm_b.h], [u(d), l.norm_s.to_bits()], rows, 32)
+    ew(r.ks.bypass, [x.h, orig.h, l.bypass.h], [u(rows * d), u(d)], rows * d)
+    give(mut r, orig)
+    give(mut r, w)
+}
+
+priv fn run_layers(mut r: Run, st: GStack, x: dam.gpu.Buf, nb: u64, t: u64, pos_dim: u64) needs { dam.gpu.Metal, dam.num.Libm } {
+    let pe = pe_for(mut r, t, pos_dim)
+    for l in st.layers {
+        layer_forward(mut r, l, x, nb, t, st.dim, pe)
+    }
+}
+
+priv fn stack_forward(mut r: Run, st: GStack, x: dam.gpu.Buf, nb: u64, t: u64, pos_dim: u64) needs { dam.gpu.Metal, dam.num.Libm } {
+    if st.ds == 1 {
+        run_layers(mut r, st, x, nb, t, pos_dim)
+        return
+    }
+    let d = st.dim
+    let dt = (t + st.ds - 1) / st.ds
+    let y = take(mut r, nb * dt * d)
+    let p: Vec<u32> = [u(nb), u(t), u(dt), u(d), u(st.ds)]
+    ew(r.ks.downsample, [x.h, y.h, st.down.h], p, nb * dt * d)
+    run_layers(mut r, st, y, nb, dt, pos_dim)
+    ew(r.ks.up_combine, [x.h, y.h, st.combine.h], p, nb * t * d)
+    give(mut r, y)
+}
+
+// ------------------------------------------------------------------------------------------- front end
+
+/// conv3 of dam.encoder over the batch: (pieces x t x f x cin) -> (pieces x (to + 2 pad) x fo x n).
+priv fn conv3(mut r: Run, x: dam.gpu.Buf, nb: u64, t: u64, f: u64, cin: u64, l: GLin, st: u64, sf: u64, pf: u64, pad: u64) -> (dam.gpu.Buf, u64, u64) needs { dam.gpu.Metal } {
+    let to = (t - 3) / st + 1
+    let fo = (f + 2 * pf - 3) / sf + 1
+    let tb = std.num.max(262_144 / (fo * 9 * cin), 1)
+    let n = l.n
+    let total = nb * (to + 2 * pad) * fo * n
+    let y = take(mut r, total)
+    let p: Vec<u32> = [u(nb), u(t), u(f), u(cin), u(st), u(sf), u(pf), u(to), u(fo), u(n), u(pad), u(tb * fo * n)]
+    ew(r.ks.conv3, [x.h, l.w.h, l.b.h, y.h], p, total)
+    (y, to, fo)
+}
+
+/// Rows of the encoder for a batch of `nb` pieces of fbank features (each t x 80): the joiner's encoder projection
+/// of the encoder output (pieces x te x joiner dim), the encoder output (pieces x te x enc dim) and te. Only
+/// records the work; commit and wait to get it, then give both buffers back (`Run.done`).
+pub fn GEncoder.encode(e: GEncoder, mut r: Run, feats: dam.gpu.Buf, nb: u64, t: u64, lang: u64) -> (dam.gpu.Buf, dam.gpu.Buf, u64) needs { dam.gpu.Metal, dam.num.Libm } {
+    let fw = dam.encoder.FW
+    let c3 = dam.encoder.C3
+    let row = fw * c3
+    let (x0, t0, f0) = conv3(mut r, feats, nb, t, 80, 1, e.c0, 1, 1, 1, 0)
+    let (x1, t1, f1) = conv3(mut r, x0, nb, t0, f0, 8, e.c1, 2, 2, 0, 0)
+    give(mut r, x0)
+    let (rows, tc, _) = conv3(mut r, x1, nb, t1, f1, 32, e.c2, 1, 2, 0, 3)
+    give(mut r, x1)
+    // ConvNeXt: depthwise 7x7, pointwise + SwooshL (blocks of 3 time steps), pointwise + the input
+    let y = take(mut r, nb * tc * row)
+    ew(r.ks.convnext_dw, [rows.h, e.dw_w.h, e.dw_b.h, y.h], [u(nb), u(tc)], nb * tc * row)
+    let n1 = e.pw1.n
+    let h = take(mut r, nb * tc * fw * n1)
+    let tb = std.num.max(dam.encoder.RB / fw, 1)
+    lin(r, e.pw1, y, nb * tc * fw, h, G_SWL, tc * fw, tb * fw * n1)
+    let g = gm(tc * fw, c3, n1)
+    g.flags = G_BIAS | G_RESID
+    g.zb = nb
+    g.a_zb = tc * fw * n1
+    g.c_zb = tc * row
+    g.roff = 3 * row
+    g.r_zb = (tc + 6) * row
+    gemm(r, false, h, e.pw2.w, e.pw2.b, e.pw2.b, y, rows, g)
+    give(mut r, h)
+    give(mut r, rows)
+    // embedding output: QuantF (few rows per piece: the codes, then the scale), BiasNorm, language vector
+    let d0 = e.d0
+    let x = take(mut r, nb * tc * d0)
+    if tc <= 8 {
+        let gq = gm(nb * tc, d0, row)
+        gq.flags = G_BIAS | G_Q8
+        gemm(r, false, y, e.out.codes, e.out.b, e.out.s, x, x, gq)
+    } else {
+        lin(r, e.out, y, nb * tc, x, 0, nb * tc, 1 << 30)
+    }
+    give(mut r, y)
+    dam.gpu.run1(r.ks.bias_norm, [x.h, e.norm_b.h], [u(d0), e.norm_s.to_bits()], nb * tc, 32)
+    ew(r.ks.add_row, [x.h, e.lang_vec[lang].h], [u(nb * tc * d0), u(d0)], nb * tc * d0)
+    // the stacks, each one's output kept for the full-width combination
+    let outs: Vec<dam.gpu.Buf> = []
+    let cur = x
+    let cd = d0
+    for st in e.stacks {
+        let nx = take(mut r, nb * tc * st.dim)
+        ew(r.ks.widen, [cur.h, nx.h], [u(nb * tc), u(cd), u(st.dim)], nb * tc * st.dim)
+        if outs.is_empty() {
+            give(mut r, cur)
+        }
+        cur = nx
+        cd = st.dim
+        stack_forward(mut r, st, cur, nb, tc, e.pos_dim)
+        outs.push(cur)
+    }
+    // the last stack, then the extra channels of earlier, wider stacks
+    let last = e.stacks.len() - 1
+    let ps: Vec<u64> = [last]
+    let pa: Vec<u64> = [0]
+    let pb: Vec<u64> = [e.stacks[last].dim]
+    let od = e.stacks[last].dim
+    let i = last
+    while i > 0 {
+        i -= 1
+        let d = e.stacks[i].dim
+        if d > od {
+            ps.push(i)
+            pa.push(od)
+            pb.push(d)
+            od = d
+        }
+    }
+    let full = take(mut r, nb * tc * od)
+    let o: u64 = 0
+    for q in 0..ps.len() {
+        let sd = e.stacks[ps[q]].dim
+        let cols = pb[q] - pa[q]
+        ew(r.ks.copy_cols, [outs[ps[q]].h, full.h], [u(nb * tc), u(sd), u(pa[q]), u(pb[q]), u(od), u(o)], nb * tc * cols)
+        o += cols
+    }
+    for b in outs {
+        give(mut r, b)
+    }
+    let ds = e.n_down
+    let te = (tc + ds - 1) / ds
+    let enc = take(mut r, nb * te * od)
+    ew(r.ks.downsample, [full.h, enc.h, e.out_down.h], [u(nb), u(tc), u(te), u(od), u(ds)], nb * te * od)
+    give(mut r, full)
+    let ep = lin_new(mut r, e.j_enc, enc, nb * te)
+    (ep, enc, te)
+}
+
+/// Give back a buffer `encode` returned, once read.
+pub fn Run.done(mut r: Run, b: dam.gpu.Buf) {
+    give(mut r, b)
+}
+
+pub fn GEncoder.joiner_dim(e: GEncoder) -> u64 {
+    e.j_enc.n
+}
+
+/// A buffer of at least n floats from the run's pool.
+pub fn Run.take(mut r: Run, n: u64) -> dam.gpu.Buf needs { dam.gpu.Metal } {
+    take(mut r, n)
+}
