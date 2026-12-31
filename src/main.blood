@@ -1,9 +1,16 @@
 /// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given.
 ///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu] [--fixed [--batch N]] [--vad-model PATH]
-///                      [--format text|tsv|srt|vtt] [--words]
+///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
 ///     The recording is cut at pauses by Silero VAD, as TinyASR's file mode does (its only file mode); `--fixed`
 ///     cuts it into plain 20 s pieces instead (phases 1 and 2). `--words` is `--format tsv`: start_ms, end_ms, word.
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
+///     `--speakers` labels each word with a speaker (CAM++ embeddings of the speech, clustered; dam.speakers):
+///     `auto` finds the count (at most 8), N gives exactly N. The TSV gets a speaker column, the text a
+///     `[Speaker N]` paragraph per turn, the subtitles a `<v Speaker N>` tag and a cue break at every change. The
+///     speaker model is 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx next to MODEL.tzf unless
+///     `--speaker-model` says where. Off by default.
+///   tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]
+///     Speaker turns only (no transcript), as RTTM on stdout; MODEL.tzf gives only the VAD thresholds.
 ///   tinydam vad-probs VAD.onnx FILE.wav OUT.bin   (the speech probability of every 512-sample chunk, f32 LE)
 ///   tinydam compare MODEL.tzf FILE.wav --lang CODE   (GPU encoder output of the first piece against the CPU's)
 ///   tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu]
@@ -19,7 +26,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words]\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -31,6 +38,71 @@ priv fn vad_path(model: str, given: str) -> str {
         NotFound { .. } => ".",
     }
     std.path.join(if dir.is_empty() { "." } else { dir }, "silero_vad.onnx")
+}
+
+/// The speaker model: `given`, else the CAM++ file next to the recognizer.
+priv fn speaker_path(model: str, given: str) -> str {
+    if !given.is_empty() {
+        return given.clone()
+    }
+    let dir = std.path.parent(model) catch {
+        NotFound { .. } => ".",
+    }
+    std.path.join(if dir.is_empty() { "." } else { dir }, "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")
+}
+
+priv fn load_speakers(path: str) -> Option<dam.speakers.Speakers> needs { std.sys.Fs, std.sys.Stdio, dam.num.Libm } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    let s = dam.speakers.load(b) catch {
+        dam.onnx.BadOnnx { what } => {
+            std.sys.Stdio.eprintln("tinydam: $path: $what")
+            return .None
+        }
+    }
+    .Some(s)
+}
+
+/// `--speakers`: off (""), auto (0) or a count.
+priv fn speaker_opts(v: str) -> Option<dam.speakers.cluster.Options> {
+    if v == "auto" {
+        return .Some(dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+    }
+    let n = std.num.parse_u64(v) ?? 0
+    if n < 1 || n > 8 {
+        return .None
+    }
+    .Some(dam.speakers.cluster.Options { speakers: n, max_speakers: 8 })
+}
+
+/// Seconds with 3 decimals.
+priv fn f3(samples: u64) -> str {
+    let ms = samples / 16
+    let r = ms % 1000
+    "${ms / 1000}.${if r < 10 { "00" } else if r < 100 { "0" } else { "" }}$r"
+}
+
+/// The file name without its folder and extension.
+priv fn stem(p: str) -> str {
+    let parts = p.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let bits = last.split(".")
+    if bits.len() > 1 {
+        let keep: Vec<str> = []
+        for i in 0..bits.len() - 1 {
+            keep.push(bits[i].clone())
+        }
+        return std.text.join(keep, ".")
+    }
+    last
+}
+
+/// The speaker turns of a recording as RTTM.
+priv fn rttm(name: str, ts: [dam.speakers.Turn]) -> str {
+    let s = ""
+    for t in ts {
+        s.push("SPEAKER $name 1 ${f3(t.a)} ${f3(t.b - t.a)} <NA> <NA> ${t.speaker} <NA> <NA>\n")
+    }
+    s
 }
 
 priv fn load_vad(path: str) -> Option<dam.vad.Vad> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -245,6 +317,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let fixed = false
     let vad_model = ""
     let format = "text"
+    let speakers = ""
+    let speaker_model = ""
     let batch = BATCH
     let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false }
     let i: u64 = 0
@@ -299,6 +373,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
                 return 2
             }
             i += 2
+        } else if args[i] == "--speakers" && i + 1 < args.len() {
+            speakers = args[i + 1].clone()
+            if speaker_opts(speakers).is_none() {
+                std.sys.Stdio.eprintln("tinydam: --speakers takes auto or a count 1..8")
+                return 2
+            }
+            i += 2
+        } else if args[i] == "--speaker-model" && i + 1 < args.len() {
+            speaker_model = args[i + 1].clone()
+            i += 2
         } else if args[i] == "--vad-model" && i + 1 < args.len() {
             vad_model = args[i + 1].clone()
             i += 2
@@ -327,6 +411,39 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         return 0
     }
     let cmd = if pos.is_empty() { "" } else { pos[0].clone() }
+    if cmd == "diarize" && pos.len() == 3 {
+        let o = speaker_opts(if speakers.is_empty() { "auto" } else { speakers }) ?? dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 }
+        let .Some(sp) = load_speakers(speaker_path(pos[1], speaker_model))? else {
+            return 1
+        }
+        let zb = std.sys.Fs.read(pos[1])?
+        let (on, off) = dam.asr.vad_settings(move zb) catch {
+            dam.tzf.BadModel { what } => {
+                std.sys.Stdio.eprintln("tinydam: $what")
+                return 1
+            }
+        }
+        let .Some(vad) = load_vad(vad_path(pos[1], vad_model))? else {
+            return 1
+        }
+        let audio = read_audio(pos[2])?
+        if audio.is_empty() {
+            return 1
+        }
+        let t0 = std.perf.now_ns()
+        let vf = vad.flags(audio, on, off)
+        let t1 = std.perf.now_ns()
+        let segs = dam.speakers.segments(vf, dam.file.FR, audio.len())
+        let ts = sp.diarize(audio, segs, o)
+        let t2 = std.perf.now_ns()
+        let name = stem(pos[2])
+        std.sys.Stdio.write_out(rttm(name, ts))?
+        if std.sys.Env.var("TINYDAM_TIMES") is .Some(_) {
+            let nw = dam.speakers.windows(dam.speakers.join(segs)).len()
+            std.sys.Stdio.eprintln("vad ${ms(t1 - t0)} ms, speakers ${ms(t2 - t1)} ms ($nw windows), audio ${f3(audio.len())} s")
+        }
+        return 0
+    }
     if cmd == "live" && pos.len() == 2 && !lang.is_empty() {
         lo.cpu = cpu
         return live(pos[1], lang, vad_model, lo)?
@@ -334,6 +451,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare" || cmd == "stream-tokens" || cmd == "gpu-lanes") || lang.is_empty() {
         std.sys.Stdio.eprintln(usage())
         return 2
+    }
+    if !speakers.is_empty() && fixed {
+        std.sys.Stdio.eprintln("tinydam: speaker labels need the VAD cuts (drop --fixed)")
+        return 2
+    }
+    // the speaker model is read before the long work, so a bad path fails at once
+    let sps: Vec<dam.speakers.Speakers> = []
+    if !speakers.is_empty() && cmd == "transcribe" {
+        let .Some(sp) = load_speakers(speaker_path(pos[1], speaker_model))? else {
+            return 1
+        }
+        sps.push(sp)
     }
     let use_gpu = !cpu
     if use_gpu && !open_gpu() {
@@ -416,8 +545,23 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         let .Some(vad) = load_vad(vad_path(pos[1], vad_model))? else {
             return 1
         }
-        let ws = model.transcribe_file(audio, k, vad, use_gpu, opts, mut tm)
-        std.sys.Stdio.write_out(dam.format.render(ws, format))?
+        let vf = model.speech_flags(audio, vad, mut tm)
+        let ws = model.transcribe_flags(audio, k, vf, use_gpu, opts, mut tm)
+        let labels: Vec<u64> = []
+        if sps.get_view(0) is .Some(sp) {
+            let s0 = std.perf.now_ns()
+            let o = speaker_opts(speakers) ?? dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 }
+            let ts = sp.diarize(audio, dam.speakers.segments(vf, dam.file.FR, audio.len()), o)
+            let spans: Vec<dam.speakers.Span> = []
+            for w in ws {
+                let a = std.num.max(std.f64.round(w.start.to_f64() * 1000.0).to_i64(), 0).to_u64()
+                let b = std.num.max(std.f64.round(w.end.to_f64() * 1000.0).to_i64(), 0).to_u64()
+                spans.push(dam.speakers.Span { a, b: std.num.max(a, b) })
+            }
+            labels = dam.speakers.label_words(ts, spans)
+            tm.speakers += std.perf.now_ns() - s0
+        }
+        std.sys.Stdio.write_out(dam.format.render_speakers(ws, labels, format))?
     }
     let t2 = std.perf.now_ns()
     if std.sys.Env.var("TINYDAM_TIMES") is .Some(_) {
@@ -429,6 +573,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         }
         if !fixed {
             std.sys.Stdio.eprintln("  vad ${ms(tm.vad)} ms, recording the GPU work ${ms(tm.record)} ms, ${tm.pieces} pieces; ${model.decoder.sizes(k)}")
+            if !speakers.is_empty() {
+                std.sys.Stdio.eprintln("  speakers ${ms(tm.speakers)} ms")
+            }
         }
     }
     dam.gpu.Metal.report()

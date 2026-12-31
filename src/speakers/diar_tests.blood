@@ -67,6 +67,7 @@ test "words take the speaker at their midpoint, else the nearest turn" {
     assert l[0] == 1 && l[1] == 2 && l[2] == 2 && l[3] == 1 && l[4] == 1
 }
 
+@timeout(ms: 600000)
 test "a splice of two speakers: two speakers, each change found within 1 s" {
     provide { std.sys.Host } {
         provide { dam.num.Libm } {

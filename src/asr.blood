@@ -41,6 +41,12 @@ priv fn prob(z: dam.tzf.Tzf, k: str) -> Option<f32> fails { dam.tzf.BadModel } {
     .Some(v.to_f32())
 }
 
+/// The VAD thresholds of a model file without loading its networks.
+pub fn vad_settings(move bytes: Vec<u8>) -> (f32, f32) fails { dam.tzf.BadModel } {
+    let z = dam.tzf.parse(move bytes)?
+    vad_thresholds(z)?
+}
+
 /// The VAD thresholds of a model file (TZF7 "vad_on" / "vad_off"; else 0.5 / 0.35).
 priv fn vad_thresholds(z: dam.tzf.Tzf) -> (f32, f32) fails { dam.tzf.BadModel } {
     let on_set = prob(z, "vad_on")?
@@ -190,10 +196,12 @@ pub struct Times {
     pieces: u64
     /// recording the GPU's work
     record: u64
+    /// the speaker stage (dam.speakers), when on
+    speakers: u64
 }
 
 pub fn Times.new() -> Times {
-    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0, vad: 0, pieces: 0, record: 0 }
+    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0, vad: 0, pieces: 0, record: 0, speakers: 0 }
 }
 
 /// Fbank features of pieces a..b (each `len` samples, t frames) into buffer `fe`, in parallel.
@@ -500,9 +508,20 @@ priv fn Model.collect(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, 
 /// come from walking the true cutting through them, so they are the same as one cutting alone. Half the chains
 /// are on the GPU while the CPU decodes the other half.
 pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+    let vf = m.speech_flags(audio, vad, mut tm)
+    m.transcribe_flags(audio, lang, vf, gpu, opts, mut tm)
+}
+
+/// The Silero speech flag of every 40 ms frame, with this model's thresholds.
+pub fn Model.speech_flags(m: Model, audio: [f32], vad: dam.vad.Vad, mut tm: Times) -> Vec<bool> needs { std.tasks.Tasks } {
     let s0 = std.perf.now_ns()
     let vf = vad.flags(audio, m.vad_on, m.vad_off)
     tm.vad += std.perf.now_ns() - s0
+    vf
+}
+
+/// `transcribe_file` from speech flags already computed.
+pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
     // whole 40 ms frames, the last one zero-padded (file.rs `finish`)
     let nf = vf.len()
     let x: Vec<f32> = Vec.filled(nf * dam.file.FR, 0.0f32)

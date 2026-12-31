@@ -1,0 +1,32 @@
+// Output formats with and without speaker labels.
+
+priv fn w(t: str, a: f32, b: f32) -> dam.file.Word {
+    dam.file.Word { text: t.clone(), start: a, end: b }
+}
+
+priv fn sample() -> Vec<dam.file.Word> {
+    [w("مرحبا", 0.0f32, 0.5f32), w("بكم.", 0.6f32, 1.0f32), w("أهلا", 1.2f32, 1.5f32), w("وسهلا", 1.6f32, 2.0f32)]
+}
+
+test "without speakers the output is as before" {
+    let ws = sample()
+    assert dam.format.render(ws, "tsv") == "0\t500\tمرحبا\n600\t1000\tبكم.\n1200\t1500\tأهلا\n1600\t2000\tوسهلا\n"
+    assert dam.format.render_speakers(ws, [], "text") == dam.format.render(ws, "text")
+}
+
+test "tsv gets a speaker column" {
+    let t = dam.format.render_speakers(sample(), [1u64, 1, 2, 2], "tsv")
+    assert t == "0\t500\t1\tمرحبا\n600\t1000\t1\tبكم.\n1200\t1500\t2\tأهلا\n1600\t2000\t2\tوسهلا\n"
+}
+
+test "text gets a tagged paragraph per turn" {
+    let t = dam.format.render_speakers(sample(), [1u64, 1, 2, 1], "text")
+    assert t == "[Speaker 1] مرحبا بكم.\n\n[Speaker 2] أهلا\n\n[Speaker 1] وسهلا\n"
+}
+
+test "cues never span two speakers and carry voice tags" {
+    let v = dam.format.render_speakers(sample(), [1u64, 2, 2, 2], "vtt")
+    assert v == "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\n<v Speaker 1>مرحبا\n\n00:00:00.600 --> 00:00:01.000\n<v Speaker 2>بكم.\n\n00:00:01.200 --> 00:00:02.000\n<v Speaker 2>أهلا وسهلا\n\n"
+    let s = dam.format.render_speakers(sample(), [1u64, 1, 1, 2], "srt")
+    assert s == "1\n00:00:00,000 --> 00:00:01,000\n<v Speaker 1>مرحبا بكم.\n\n2\n00:00:01,200 --> 00:00:01,500\n<v Speaker 1>أهلا\n\n3\n00:00:01,600 --> 00:00:02,000\n<v Speaker 2>وسهلا\n\n"
+}

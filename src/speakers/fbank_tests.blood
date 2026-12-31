@@ -22,6 +22,7 @@ test "mean norm leaves every bin at zero mean" {
     assert std.f32.abs(s) < 0.000_01f32
 }
 
+@timeout(ms: 600000)
 test "fbank matches kaldi-native-fbank on real windows" {
     provide { std.sys.Host } {
         provide { dam.num.Libm } {

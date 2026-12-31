@@ -1,4 +1,7 @@
-/// Words out as text, a TSV of times (start_ms, end_ms, word) or subtitles (SRT, WebVTT).
+/// Words out as text, a TSV of times (start_ms, end_ms, word) or subtitles (SRT, WebVTT). With speaker labels
+/// (one per word, 1..K): the TSV gets a speaker column (start_ms, end_ms, speaker, word), the text a paragraph per
+/// turn starting `[Speaker N]`, and subtitle cues break where the speaker changes and start with the WebVTT voice
+/// tag `<v Speaker N>` (in SRT too).
 namespace dam.format
 
 /// Longest subtitle cue (s) and its most characters, when no sentence ends sooner.
@@ -35,14 +38,15 @@ priv fn ends(w: str) -> bool {
     w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("؟") || w.ends_with("…")
 }
 
-/// Cues: runs of words up to a sentence end, CUE_SECS or CUE_CHARS (first word, end word + 1).
-priv fn cues(ws: [dam.file.Word]) -> Vec<(u64, u64)> {
+/// Cues: runs of words up to a sentence end, CUE_SECS, CUE_CHARS or a change of speaker (first word, end word + 1).
+priv fn cues(ws: [dam.file.Word], spk: [u64]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let a: u64 = 0
     let chars: u64 = 0
     for i in 0..ws.len() {
         let n = count(ws[i].text)
-        if i > a && (chars + 1 + n > CUE_CHARS || ws[i].end - ws[a].start > CUE_SECS) {
+        let turn = !spk.is_empty() && i > a && spk[i] != spk[i - 1]
+        if i > a && (turn || chars + 1 + n > CUE_CHARS || ws[i].end - ws[a].start > CUE_SECS) {
             out.push((a, i))
             a = i
             chars = 0
@@ -61,10 +65,21 @@ priv fn cues(ws: [dam.file.Word]) -> Vec<(u64, u64)> {
 }
 
 pub fn render(ws: [dam.file.Word], format: str) -> str {
+    render_speakers(ws, [], format)
+}
+
+/// `render` with a speaker label per word (none: `spk` empty).
+pub fn render_speakers(ws: [dam.file.Word], spk: [u64], format: str) -> str {
+    let on = !spk.is_empty()
     let s = ""
     if format == "tsv" {
-        for w in ws {
-            s.push("${ms(w.start)}\t${ms(w.end)}\t${w.text}\n")
+        for i in 0..ws.len() {
+            let w = ws[i]
+            if on {
+                s.push("${ms(w.start)}\t${ms(w.end)}\t${spk[i]}\t${w.text}\n")
+            } else {
+                s.push("${ms(w.start)}\t${ms(w.end)}\t${w.text}\n")
+            }
         }
         return s
     }
@@ -74,7 +89,7 @@ pub fn render(ws: [dam.file.Word], format: str) -> str {
             s.push("WEBVTT\n\n")
         }
         let k: u64 = 1
-        for (a, b) in cues(ws) {
+        for (a, b) in cues(ws, spk) {
             let t: Vec<str> = []
             for i in a..b {
                 t.push(ws[i].text.clone())
@@ -82,8 +97,26 @@ pub fn render(ws: [dam.file.Word], format: str) -> str {
             if format == "srt" {
                 s.push("$k\n")
             }
-            s.push("${stamp(ws[a].start, sep)} --> ${stamp(ws[b - 1].end, sep)}\n${std.text.join(t, " ")}\n\n")
+            let voice = if on { "<v Speaker ${spk[a]}>" } else { "" }
+            s.push("${stamp(ws[a].start, sep)} --> ${stamp(ws[b - 1].end, sep)}\n$voice${std.text.join(t, " ")}\n\n")
             k += 1
+        }
+        return s
+    }
+    if on {
+        let i: u64 = 0
+        while i < ws.len() {
+            let j = i
+            let t: Vec<str> = []
+            while j < ws.len() && spk[j] == spk[i] {
+                t.push(ws[j].text.clone())
+                j += 1
+            }
+            if i > 0 {
+                s.push("\n")
+            }
+            s.push("[Speaker ${spk[i]}] ${std.text.join(t, " ")}\n")
+            i = j
         }
         return s
     }
