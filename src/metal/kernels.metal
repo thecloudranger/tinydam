@@ -435,38 +435,6 @@ kernel void conv_dw(device const float *gt [[buffer(0)]], device float *yo [[buf
 }
 
 // ----------------------------------------------------------------------------------------------- front end
-// 3x3 convolution of channels-last images (per piece t x f x cin) as dam.encoder `conv3`: per output one fused
-// chain over taps (tap-major, zeros outside), then SwooshR in the CPU path's blocks; `pad` zero rows each side.
-// bufs: x, w (n x 9 cin, tap-major), bias, out. p: pieces, t, f, cin, st, sf, pf, to, fo, n, pad, blk
-kernel void conv3(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device const float *bias [[buffer(2)]],
-                  device float *out [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[thread_position_in_grid]]) {
-    uint t = p[1], f = p[2], cin = p[3], st = p[4], sf = p[5], pf = p[6], to = p[7], fo = p[8], n = p[9], pad = p[10], blk = p[11];
-    uint per = (to + 2 * pad) * fo * n;
-    if (g >= p[0] * per) return;
-    uint b = g / per, q = g % per;
-    uint co = q % n, j = (q / n) % fo, ro = q / (n * fo);
-    if (ro < pad || ro >= pad + to) {
-        out[g] = 0.0f;
-        return;
-    }
-    uint i = ro - pad;
-    device const float *xb = x + (ulong)b * t * f * cin;
-    device const float *wr = w + co * 9 * cin;
-    float acc = bias[co];
-    for (uint a = 0; a < 3; a++) {
-        for (uint bb = 0; bb < 3; bb++) {
-            uint tt = i * st + a;
-            int ff = int(j * sf + bb) - int(pf);
-            bool ok = ff >= 0 && uint(ff) < f;
-            for (uint ci = 0; ci < cin; ci++) {
-                float v = ok ? xb[(tt * f + uint(ff)) * cin + ci] : 0.0f;
-                acc = fma(v, wr[(a * 3 + bb) * cin + ci], acc);
-            }
-        }
-    }
-    out[g] = swoosh_at(acc, (i * fo + j) * n + co, to * fo * n, blk, false);
-}
-
 // ConvNeXt depthwise 7x7 over rows (per piece (t + 6) x 19 x 128) giving t rows (dam.encoder `convnext`).
 // bufs: rows, w (49 x 128), bias, out. p: pieces, t
 kernel void convnext_dw(device const float *rows [[buffer(0)]], device const float *w [[buffer(1)]], device const float *bias [[buffer(2)]],

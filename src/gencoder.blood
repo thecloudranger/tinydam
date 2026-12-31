@@ -20,7 +20,6 @@ pub struct Ks {
     nonlin_out: i32
     glu: i32
     conv_dw: i32
-    conv3: i32
     convnext_dw: i32
     im2col: i32
     zero_span: i32
@@ -145,7 +144,6 @@ pub fn kernels() -> Ks needs { dam.gpu.Metal } {
         nonlin_out: kn("nonlin_out"),
         glu: kn("glu"),
         conv_dw: kn("conv_dw"),
-        conv3: kn("conv3"),
         convnext_dw: kn("convnext_dw"),
         im2col: kn("im2col"),
         zero_span: kn("zero_span"),
@@ -158,7 +156,7 @@ pub fn kernels() -> Ks needs { dam.gpu.Metal } {
 }
 
 pub fn Ks.all_found(k: Ks) -> bool {
-    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma, k.gemm_mmd, k.gemm_mmd_nn, k.gemm_mmd16, k.gemm_mmd16_nn]
+    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma, k.gemm_mmd, k.gemm_mmd_nn, k.gemm_mmd16, k.gemm_mmd16_nn]
     for x in v {
         if x < 0 {
             return false
