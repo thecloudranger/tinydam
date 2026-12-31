@@ -1,0 +1,179 @@
+// Clustering of speaker embeddings: the eigen-solver against closed forms, and the whole clustering on made-up
+// embedding sets (fixed seeds, so every run is the same).
+
+priv fn pi() -> f64 {
+    std.f64.from_bits(0x4009_21fb_5444_2d18)
+}
+
+/// A path graph of n nodes with unit weights, nodes from `off`.
+priv fn path_edges(n: u64, off: u64, mut out: Vec<(u64, u64, f32)>) {
+    for i in 0..n - 1 {
+        out.push((off + i, off + i + 1, 1.0f32))
+    }
+}
+
+/// n unit-length embeddings around `k` random centres with the given cluster sizes; cosines inside a cluster come
+/// out near 0.6, as real 1.5 s windows of one speaker do.
+priv fn blobs(sizes: [u64], seed: u64) -> Vec<f32> {
+    let d = dam.speakers.campp.DIM
+    let r = dam.speakers.cluster.Rng.new(seed)
+    let centres: Vec<Vec<f64>> = []
+    for _ in 0..sizes.len() {
+        let c: Vec<f64> = []
+        for _ in 0..d {
+            c.push(r.gauss())
+        }
+        centres.push(c)
+    }
+    let out: Vec<f32> = []
+    for ci in 0..sizes.len() {
+        for _ in 0..sizes[ci] {
+            let v: Vec<f64> = []
+            let nn = 0.0
+            for j in 0..d {
+                let x = centres[ci][j] + 0.8 * r.gauss()
+                v.push(x)
+                nn += x * x
+            }
+            for j in 0..d {
+                out.push((v[j] / std.f64.sqrt(nn)).to_f32())
+            }
+        }
+    }
+    out
+}
+
+priv fn distinct(l: [u64]) -> u64 {
+    let s: Set<u64> = Set.new()
+    for x in l {
+        s.insert(x)
+    }
+    s.len()
+}
+
+/// Do the labels split the points exactly as the blob sizes do (up to renaming)?
+priv fn pure(l: [u64], sizes: [u64]) -> bool {
+    let a: u64 = 0
+    let seen: Set<u64> = Set.new()
+    for s in sizes {
+        let first = l[a]
+        if seen.contains(first) {
+            return false
+        }
+        seen.insert(first)
+        for i in a..a + s {
+            if l[i] != first {
+                return false
+            }
+        }
+        a += s
+    }
+    true
+}
+
+test "path graph: the smallest Laplacian eigenvalues are 2 - 2 cos(k pi / n)" {
+    let n: u64 = 300
+    let es: Vec<(u64, u64, f32)> = []
+    path_edges(n, 0, mut es)
+    let g = dam.speakers.cluster.graph(n, es)
+    let e = dam.speakers.cluster.smallest(g, 16)
+    assert e.vals.len() == 16
+    for k in 0..16 {
+        let want = 2.0 - 2.0 * std.f64.cos(k.to_f64() * pi() / n.to_f64())
+        assert std.f64.abs(e.vals[k] - want) < 0.000_000_1
+    }
+    // the eigenvectors: L v = lambda v
+    for k in 0..16 {
+        let worst: f64 = 0.0
+        for i in 0..n {
+            let lv: f64 = 0.0
+            let deg: f64 = 0.0
+            if i > 0 {
+                lv -= e.vecs[(i - 1) * 16 + k]
+                deg += 1.0
+            }
+            if i + 1 < n {
+                lv -= e.vecs[(i + 1) * 16 + k]
+                deg += 1.0
+            }
+            lv += deg * e.vecs[i * 16 + k]
+            worst = std.f64.max(worst, std.f64.abs(lv - e.vals[k] * e.vecs[i * 16 + k]))
+        }
+        assert worst < 0.000_01
+    }
+}
+
+test "disconnected graph: each component gives its own zero eigenvalue" {
+    let es: Vec<(u64, u64, f32)> = []
+    path_edges(40, 0, mut es)
+    path_edges(40, 40, mut es)
+    path_edges(20, 80, mut es)
+    let g = dam.speakers.cluster.graph(100, es)
+    let e = dam.speakers.cluster.smallest(g, 6)
+    assert std.f64.abs(e.vals[0]) < 0.000_000_1
+    assert std.f64.abs(e.vals[1]) < 0.000_000_1
+    assert std.f64.abs(e.vals[2]) < 0.000_000_1
+    let l1 = 2.0 - 2.0 * std.f64.cos(pi() / 40.0)
+    assert std.f64.abs(e.vals[3] - l1) < 0.000_000_1
+    assert std.f64.abs(e.vals[4] - l1) < 0.000_000_1
+}
+
+test "few windows: average-link clustering finds 3 speakers" {
+    provide { std.tasks.PoolTasks } {
+        let sizes: [u64; 3] = [12, 9, 10]
+        let x = blobs(sizes, 7)
+        let l = dam.speakers.cluster.cluster(x, 31, dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+        assert distinct(l) == 3
+        assert pure(l, sizes)
+        assert l[0] == 0
+    }
+}
+
+test "many windows: spectral clustering finds the speaker count" {
+    provide { std.tasks.PoolTasks } {
+        for (sizes, seed) in [([150u64, 120, 0], 1u64), ([340u64, 60, 0], 2u64), ([200u64, 150, 90], 3u64)] {
+            let sz: Vec<u64> = []
+            for s in sizes {
+                if s > 0 {
+                    sz.push(s)
+                }
+            }
+            let n: u64 = sizes[0] + sizes[1] + sizes[2]
+            let x = blobs(sz, seed)
+            let l = dam.speakers.cluster.cluster(x, n, dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+            assert distinct(l) == sz.len()
+            assert pure(l, sz)
+        }
+    }
+}
+
+test "a given speaker count is exact in both branches" {
+    provide { std.tasks.PoolTasks } {
+        let small = blobs([10u64, 10, 10], 4)
+        for k in [1u64, 2, 3, 5] {
+            let l = dam.speakers.cluster.cluster(small, 30, dam.speakers.cluster.Options { speakers: k, max_speakers: 8 })
+            assert distinct(l) == k
+        }
+        let big = blobs([100u64, 80, 60], 5)
+        for k in [1u64, 2, 3, 4, 6] {
+            let l = dam.speakers.cluster.cluster(big, 240, dam.speakers.cluster.Options { speakers: k, max_speakers: 8 })
+            assert distinct(l) == k
+        }
+    }
+}
+
+test "one speaker stays one" {
+    provide { std.tasks.PoolTasks } {
+        let x = blobs([200u64], 6)
+        let l = dam.speakers.cluster.cluster(x, 200, dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+        assert distinct(l) == 1
+    }
+}
+
+test "clusters of 4 windows or fewer join the nearest big one" {
+    provide { std.tasks.PoolTasks } {
+        let x = blobs([100u64, 100, 3], 8)
+        let l = dam.speakers.cluster.cluster(x, 203, dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+        assert distinct(l) == 2
+    }
+}

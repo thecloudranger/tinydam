@@ -1,0 +1,119 @@
+// The speaker stage: windows inside speech, turns from window labels, word labels, and a two-speaker splice.
+
+priv fn sp(a: f64, b: f64) -> dam.speakers.Span {
+    dam.speakers.Span { a: (a * 16000.0).to_u64(), b: (b * 16000.0).to_u64() }
+}
+
+test "windows: 1.5 s every 0.75 s inside each segment, the last clipped" {
+    let w = dam.speakers.windows([sp(0.0, 3.0)])
+    assert w.len() == 3
+    assert w[0].a == 0 && w[0].b == 24000
+    assert w[1].a == 12000 && w[1].b == 36000
+    assert w[2].a == 24000 && w[2].b == 48000
+    // 3.1 s: one more, clipped at the end
+    let w2 = dam.speakers.windows([sp(0.0, 3.1)])
+    assert w2.len() == 4 && w2[3].a == 36000 && w2[3].b == 49600
+}
+
+test "windows: short segments get one window, very short ones none" {
+    let w = dam.speakers.windows([sp(0.0, 0.5), sp(2.0, 2.3), sp(5.0, 5.75)])
+    assert w.len() == 2
+    assert w[0].a == 0 && w[0].b == 8000
+    assert w[1].a == 80000 && w[1].b == 92000
+}
+
+test "segments closer than 0.3 s join" {
+    let j = dam.speakers.join([sp(0.0, 1.0), sp(1.2, 2.0), sp(2.5, 3.0)])
+    assert j.len() == 2
+    assert j[0].a == 0 && j[0].b == 32000
+    assert j[1].a == 40000
+}
+
+test "segments from speech flags" {
+    let vf: Vec<bool> = [false, true, true, false, false, true]
+    let s = dam.speakers.segments(vf, 640, 3700)
+    assert s.len() == 2
+    assert s[0].a == 640 && s[0].b == 1920
+    assert s[1].a == 3200 && s[1].b == 3700
+}
+
+test "windows are padded circularly to 1.5 s" {
+    let audio: Vec<f32> = []
+    for i in 0..30000 {
+        audio.push(i.to_f32())
+    }
+    let p = dam.speakers.padded(audio, dam.speakers.Span { a: 100, b: 10100 })
+    assert p.len() == 24000
+    assert p[0] == 100.0f32 && p[9999] == 10099.0f32 && p[10000] == 100.0f32 && p[23999] == 4099.0f32
+}
+
+test "turns: same-speaker windows merge, a change splits the overlap in half" {
+    let w = dam.speakers.windows([sp(0.0, 4.5), sp(6.0, 8.0)])
+    // windows start 0, 0.75, 1.5, 2.25, 3.0 | 6.0, 6.75
+    assert w.len() == 7
+    let t = dam.speakers.turns(w, [0u64, 0, 1, 1, 1, 0, 0])
+    assert t.len() == 3
+    assert t[0].speaker == 1 && t[0].a == 0 && t[0].b == 30000
+    assert t[1].speaker == 2 && t[1].a == 30000 && t[1].b == 72000
+    assert t[2].speaker == 1 && t[2].a == 96000 && t[2].b == 128000
+}
+
+test "words take the speaker at their midpoint, else the nearest turn" {
+    let t: Vec<dam.speakers.Turn> = [dam.speakers.Turn { a: 0, b: 32000, speaker: 1 }, dam.speakers.Turn { a: 32000, b: 64000, speaker: 2 }, dam.speakers.Turn { a: 160000, b: 192000, speaker: 1 }]
+    let ws: Vec<dam.speakers.Span> = [dam.speakers.Span { a: 500, b: 900 }, dam.speakers.Span { a: 1900, b: 2300 }, dam.speakers.Span { a: 4500, b: 4700 }, dam.speakers.Span { a: 9000, b: 9500 }, dam.speakers.Span { a: 13000, b: 13500 }]
+    let l = dam.speakers.label_words(t, ws)
+    // ms: [500, 900] in 1; [1900, 2300] midpoint 2100 in 2; [4500, 4700] nearest 2; 9250 nearest 1; 13250 in... nearest 1
+    assert l.len() == 5
+    assert l[0] == 1 && l[1] == 2 && l[2] == 2 && l[3] == 1 && l[4] == 1
+}
+
+test "a splice of two speakers: two speakers, each change found within 1 s" {
+    provide { std.sys.Host } {
+        provide { dam.num.Libm } {
+            provide { std.tasks.PoolTasks } {
+                let a = dam.speakers.gold.read_f32("research/diar/gold/clip-uae.pcm.f32")
+                let b = dam.speakers.gold.read_f32("research/diar/gold/clip-curly.pcm.f32")
+                let mb = std.sys.Fs.read("models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx") catch {
+                    std.sys.IoError { .. } => [],
+                }
+                if a.is_empty() || b.is_empty() || mb.is_empty() {
+                    return
+                }
+                let s = dam.speakers.load(mb) catch {
+                    dam.onnx.BadOnnx { .. } => return,
+                }
+                // 7 s of one, 10 s of the other, 7 s of the first again (the uae clip's last seconds hold
+                // something else)
+                let x: Vec<f32> = []
+                for i in 0..112000 {
+                    x.push(a[i])
+                }
+                for v in b {
+                    x.push(v)
+                }
+                for i in 0..112000 {
+                    x.push(a[i])
+                }
+                let segs: Vec<dam.speakers.Span> = [dam.speakers.Span { a: 0, b: x.len() }]
+                let t = s.diarize(x, segs, dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+                let spk: Set<u64> = Set.new()
+                for tt in t {
+                    spk.insert(tt.speaker)
+                }
+                let _ = dbg("splice turns: ${t.len()}, speakers ${spk.len()}, ends ${t[0].b} ${t[1].b}")
+                assert spk.len() == 2
+                assert t.len() == 3
+                let d1 = if t[0].b > 112000 { t[0].b - 112000 } else { 112000 - t[0].b }
+                let d2 = if t[1].b > 272000 { t[1].b - 272000 } else { 272000 - t[1].b }
+                assert d1 <= 16000 && d2 <= 16000
+                // exact count
+                let t2 = s.diarize(x, segs, dam.speakers.cluster.Options { speakers: 3, max_speakers: 8 })
+                let s2: Set<u64> = Set.new()
+                for tt in t2 {
+                    s2.insert(tt.speaker)
+                }
+                assert s2.len() == 3
+            }
+        }
+    }
+}

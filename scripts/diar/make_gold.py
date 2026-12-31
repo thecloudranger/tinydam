@@ -8,6 +8,7 @@ Writes raw little-endian f32 files under research/diar/gold/ (gitignored):
   win-NAME.pcm.f32               the window's samples in [-1, 1] (int16 / 32768)
   win-NAME.fbank.f32             kaldi-native-fbank, CAM++ settings, then the per-window mean removed (T x 80)
   win-NAME.emb.f32               onnxruntime embedding of that fbank (192, raw, not normalised)
+  clip-{curly,uae}.pcm.f32       10 s of one speaker (curly-hair at 60 s, uae-economy at 200 s)
   windows.tsv                    name, source, start sample, samples, frames
 """
 
@@ -92,6 +93,9 @@ def main():
         e.astype("<f4").tofile(os.path.join(OUT, f"win-{name}.emb.f32"))
         rows.append(f"{name}\t{path}\t{start}\t{n}\t{fb.shape[0]}")
         print(f"{name}: frames {fb.shape[0]} row0[:3] {fb[0, :3]} norm {np.linalg.norm(e):.6f}")
+    # 10 s clips of single speakers, for splice tests
+    for name, path, start in (("curly", "testdata/long/curly-hair.wav", 60 * 16000), ("uae", "testdata/long/uae-economy.wav", 200 * 16000)):
+        read_wav_slice(path, start, 160000).astype("<f4").tofile(os.path.join(OUT, f"clip-{name}.pcm.f32"))
     with open(os.path.join(OUT, "windows.tsv"), "w") as f:
         f.write("\n".join(rows) + "\n")
     return 0

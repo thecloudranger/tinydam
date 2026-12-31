@@ -1,0 +1,224 @@
+/// Speaker labels: who speaks when, from 16 kHz audio and its speech segments (research/diar/SPEC-campp.md section
+/// 6). This namespace is the library boundary of the speaker stage: in go samples in [-1, 1] and speech segments as
+/// sample ranges, out come speaker turns; a second step gives each word (start and end in ms) a speaker. It knows
+/// nothing of the speech model, the VAD or the output formats.
+///
+/// 1. Segments closer than 0.3 s join. Inside each, windows of 1.5 s start every 0.75 s while more than 0.75 s of
+///    the segment is left; the last window is clipped to the segment end (3D-Speaker's sub-segments). A segment of
+///    0.4 s to 0.75 s gets one window of its own (3D-Speaker drops it); a shorter one gets none.
+/// 2. Each window is padded circularly to 1.5 s, turned into fbank frames with its own mean taken off, and run
+///    through CAM++; the embeddings are L2-normalised.
+/// 3. The embeddings are clustered (dam.speakers.cluster).
+/// 4. Window labels become turns: same-speaker windows merge, and where windows of different speakers overlap the
+///    boundary is the middle of the overlap. Turns never cover the silence between segments.
+/// 5. A word takes the speaker of the turn that holds its midpoint, or of the nearest turn when none does.
+namespace dam.speakers
+
+pub const WIN: u64 = 24000
+pub const HOP: u64 = 12000
+/// Segments under 0.4 s get no window.
+const MIN_SEG: u64 = 6400
+/// Segments closer than 0.3 s join.
+const JOIN_GAP: u64 = 4800
+/// Windows embedded per batch (only these windows' activations are alive at once).
+const BATCH: u64 = 64
+
+/// A range of samples [a, b) (word spans in label_words: ms).
+@derive(Copy)
+pub struct Span {
+    a: u64
+    b: u64
+}
+
+/// A speaker turn: samples [a, b), speaker 1..K numbered by first appearance.
+@derive(Copy)
+pub struct Turn {
+    a: u64
+    b: u64
+    speaker: u64
+}
+
+pub struct Speakers {
+    model: dam.speakers.campp.Campp
+    fb: dam.speakers.fbank.Fbank
+}
+
+/// The speaker stage from the bytes of the CAM++ ONNX file.
+pub fn load(b: [u8]) -> Speakers needs { dam.num.Libm } fails { dam.onnx.BadOnnx } {
+    Speakers { model: dam.speakers.campp.load(b)?, fb: dam.speakers.fbank.Fbank.new() }
+}
+
+/// Speech segments from per-frame speech flags (frames of `fr` samples, `n` samples in all).
+pub fn segments(vf: [bool], fr: u64, n: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < vf.len() {
+        if !vf[i] {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < vf.len() && vf[j] {
+            j += 1
+        }
+        let a = i * fr
+        let b = std.num.min(j * fr, n)
+        if b > a {
+            out.push(Span { a, b })
+        }
+        i = j
+    }
+    out
+}
+
+/// Segments closer than 0.3 s joined.
+pub fn join(segs: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in segs {
+        if !out.is_empty() {
+            let l = out.len() - 1
+            if s.a <= out[l].b + JOIN_GAP {
+                out[l].b = std.num.max(out[l].b, s.b)
+                continue
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// The embedding windows of (already joined) speech segments, in time order.
+pub fn windows(segs: [Span]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in segs {
+        let len = s.b - s.a
+        if len < MIN_SEG {
+            continue
+        }
+        if len <= HOP {
+            out.push(s)
+            continue
+        }
+        let a = s.a
+        while s.b - a > HOP {
+            out.push(Span { a, b: std.num.min(a + WIN, s.b) })
+            a += HOP
+        }
+    }
+    out
+}
+
+/// The samples of window w, repeated from its start until there are 1.5 s of them.
+pub fn padded(audio: [f32], w: Span) -> Vec<f32> {
+    let n = w.b - w.a
+    let out: Vec<f32> = Vec.filled(WIN, 0.0f32)
+    for i in 0..WIN {
+        out[i] = audio[w.a + i % n]
+    }
+    out
+}
+
+/// The unit-length embeddings of the windows (n x 192), in batches on the task pool.
+pub fn Speakers.embed(s: Speakers, audio: [f32], wins: [Span]) -> Vec<f32> needs { dam.num.Libm, std.tasks.Tasks } {
+    let d = dam.speakers.campp.DIM
+    let out: Vec<f32> = Vec.with_capacity(wins.len() * d)
+    let b0: u64 = 0
+    while b0 < wins.len() {
+        let b1 = std.num.min(b0 + BATCH, wins.len())
+        let idx: Vec<u64> = []
+        for i in b0..b1 {
+            idx.push(i)
+        }
+        let es = std.tasks.par_map(idx, { i =>
+            let x = padded(audio, wins[i])
+            let f = s.fb.window(x)
+            s.model.embed(f, f.len() / dam.speakers.fbank.BINS)
+        })
+        for e in es {
+            let nn = 0.0
+            for v in e {
+                nn += v.to_f64() * v.to_f64()
+            }
+            let inv = 1.0 / std.f64.sqrt(std.f64.max(nn, 1e-30))
+            for v in e {
+                out.push((v.to_f64() * inv).to_f32())
+            }
+        }
+        b0 = b1
+    }
+    out
+}
+
+/// Turns from the windows (time order) and their labels (0-based, by first appearance).
+pub fn turns(wins: [Span], labels: [u64]) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for i in 0..wins.len() {
+        let w = wins[i]
+        let spk = labels[i] + 1
+        if out.is_empty() {
+            out.push(Turn { a: w.a, b: w.b, speaker: spk })
+            continue
+        }
+        let l = out.len() - 1
+        if out[l].speaker == spk {
+            if w.a > out[l].b {
+                out.push(Turn { a: w.a, b: w.b, speaker: spk })
+            } else {
+                out[l].b = std.num.max(out[l].b, w.b)
+            }
+            continue
+        }
+        let start = w.a
+        if w.a < out[l].b {
+            let mid = (w.a + out[l].b) / 2
+            out[l].b = mid
+            start = mid
+        }
+        out.push(Turn { a: start, b: w.b, speaker: spk })
+    }
+    out
+}
+
+/// Speaker turns of `audio` from its speech segments (sample ranges, time order).
+pub fn Speakers.diarize(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options) -> Vec<Turn> needs { dam.num.Libm, std.tasks.Tasks } {
+    let wins = windows(join(segs))
+    if wins.is_empty() {
+        return []
+    }
+    let e = s.embed(audio, wins)
+    let lab = dam.speakers.cluster.cluster(e, wins.len(), o)
+    turns(wins, lab)
+}
+
+/// The speaker of each word (spans in ms, time order) from the turns (samples): the turn holding the word's
+/// midpoint, else the nearest turn; 0 when there are no turns.
+pub fn label_words(ts: [Turn], words: [Span]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in words {
+        if ts.is_empty() {
+            out.push(0)
+            continue
+        }
+        let mid = (w.a + w.b) * 8
+        // the first turn ending after the midpoint
+        let lo: u64 = 0
+        let hi = ts.len()
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if ts[m].b <= mid {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        if lo < ts.len() && ts[lo].a <= mid {
+            out.push(ts[lo].speaker)
+            continue
+        }
+        // between turns (or past the last): the nearer one
+        let after = if lo < ts.len() { ts[lo].a - mid } else { std.u64.MAX }
+        let before = if lo > 0 { mid - ts[lo - 1].b } else { std.u64.MAX }
+        out.push(if before <= after { ts[lo - 1].speaker } else { ts[lo].speaker })
+    }
+    out
+}

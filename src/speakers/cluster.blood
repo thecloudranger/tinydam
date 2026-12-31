@@ -1,0 +1,895 @@
+/// Clustering of speaker embeddings (L2-normalised, n rows of DIM values), after 3D-Speaker's diarization recipe
+/// (research/diar/SPEC-campp.md sections 3a.4 and 6.5):
+/// - under 40 windows, average-link agglomerative clustering on cosine, stopping below 0.4 (or at the given count);
+/// - from 40 windows, spectral clustering: each row of the cosine matrix keeps its largest 1.2% (at least 6, its own
+///   diagonal included), the result is symmetrised with a zero diagonal, the unnormalised Laplacian L = D - A gives
+///   its 16 smallest eigenpairs, the speaker count is 1 + the place of the largest gap among them (at most
+///   `max_speakers`), and k-means++ (fixed seed, 10 restarts) runs on the first k eigenvectors;
+/// - without a given count, clusters of 4 windows or fewer go to the nearest big cluster, then clusters whose
+///   centroids have a cosine of 0.8 or more merge.
+///
+/// Memory: the affinity is sparse (about 1.2% of n per row), computed in blocks of rows, never as n x n. The
+/// eigenpairs come from Lanczos with full reorthogonalisation on each connected component of the graph, the
+/// tridiagonal problem from Sturm bisection and inverse iteration.
+namespace dam.speakers.cluster
+
+const AHC_MAX: u64 = 40
+const AHC_STOP: f64 = 0.4
+const P_KEEP: f64 = 0.012
+const MIN_KEEP: u64 = 6
+const EIGS: u64 = 16
+const MINOR: u64 = 4
+const MERGE: f64 = 0.8
+const ROWS: u64 = 128
+
+pub struct Options {
+    /// exactly this many speakers; 0: find the count
+    speakers: u64
+    /// the most speakers a found count may have
+    max_speakers: u64
+}
+
+/// splitmix64: a small seeded generator, so every run clusters the same way.
+pub struct Rng {
+    s: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { s: seed }
+}
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s + 0x9e37_79b9_7f4a_7c15
+    let z = r.s
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Uniform in [0, 1).
+pub fn Rng.uniform(mut r: Rng) -> f64 {
+    (r.next() >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Standard normal (Box-Muller).
+pub fn Rng.gauss(mut r: Rng) -> f64 {
+    let u = 1.0 - r.uniform()
+    let v = r.uniform()
+    std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.cos(6.283_185_307_179_586 * v)
+}
+
+/// A symmetric weighted graph without self-loops, rows in CSR form.
+pub struct Csr {
+    n: u64
+    ptr: Vec<u64>
+    col: Vec<u64>
+    val: Vec<f64>
+}
+
+@derive(Copy)
+priv struct Trip {
+    key: u64
+    v: f64
+}
+
+/// The graph from entries (row * n + col, value): duplicates add up, the diagonal is dropped.
+priv fn from_trips(n: u64, move ts: Vec<Trip>) -> Csr {
+    ts.sort_by_key { t => t.key }
+    let ptr: Vec<u64> = Vec.filled(n + 1, 0u64)
+    let col: Vec<u64> = []
+    let val: Vec<f64> = []
+    let i: u64 = 0
+    while i < ts.len() {
+        let k = ts[i].key
+        let v = 0.0
+        while i < ts.len() && ts[i].key == k {
+            v += ts[i].v
+            i += 1
+        }
+        let r = k / n
+        let c = k % n
+        if r != c {
+            col.push(c)
+            val.push(v)
+            ptr[r + 1] = ptr[r + 1] + 1
+        }
+    }
+    for r in 0..n {
+        ptr[r + 1] = ptr[r + 1] + ptr[r]
+    }
+    Csr { n, ptr, col, val }
+}
+
+/// A graph from undirected edges (i, j, w).
+pub fn graph(n: u64, edges: [(u64, u64, f32)]) -> Csr {
+    let ts: Vec<Trip> = []
+    for (i, j, w) in edges {
+        ts.push(Trip { key: i * n + j, v: w.to_f64() })
+        ts.push(Trip { key: j * n + i, v: w.to_f64() })
+    }
+    from_trips(n, ts)
+}
+
+/// y = L x with L = D - A, D the row sums of |A|.
+priv fn lap(g: Csr, x: [f64], mut y: [f64]) {
+    for r in 0..g.n {
+        let s = 0.0
+        let d = 0.0
+        for p in g.ptr[r]..g.ptr[r + 1] {
+            let w = g.val[p]
+            s += w * x[g.col[p]]
+            d += std.f64.abs(w)
+        }
+        y[r] = d * x[r] - s
+    }
+}
+
+/// Eigenpairs: values ascending, vectors n x k (row-major).
+pub struct Eig {
+    vals: Vec<f64>
+    vecs: Vec<f64>
+}
+
+/// Eigenvalues of the symmetric tridiagonal (a, b) below x.
+priv fn sturm(a: [f64], b: [f64], x: f64) -> u64 {
+    let m = a.len()
+    let c: u64 = 0
+    let d = a[0] - x
+    if d < 0.0 {
+        c += 1
+    }
+    for i in 1..m {
+        let dd = if std.f64.abs(d) < 1e-300 { 1e-300 } else { d }
+        d = a[i] - x - b[i - 1] * b[i - 1] / dd
+        if d < 0.0 {
+            c += 1
+        }
+    }
+    c
+}
+
+/// Solve (T - theta) y = z in place (T tridiagonal (a, b)), by LU with partial pivoting.
+priv fn tri_solve(a: [f64], b: [f64], theta: f64, mut z: Vec<f64>) {
+    let m = a.len()
+    if m == 1 {
+        let d = a[0] - theta
+        z[0] = z[0] / (if std.f64.abs(d) < 1e-300 { 1e-300 } else { d })
+        return
+    }
+    let dd: Vec<f64> = []
+    let du: Vec<f64> = []
+    let dl: Vec<f64> = []
+    for i in 0..m {
+        dd.push(a[i] - theta)
+    }
+    for i in 0..m - 1 {
+        du.push(b[i])
+        dl.push(b[i])
+    }
+    let du2: Vec<f64> = Vec.filled(m, 0.0)
+    let piv: Vec<bool> = Vec.filled(m, false)
+    for i in 0..m - 1 {
+        if std.f64.abs(dd[i]) >= std.f64.abs(dl[i]) {
+            if std.f64.abs(dd[i]) < 1e-300 {
+                dd[i] = 1e-300
+            }
+            let f = dl[i] / dd[i]
+            dl[i] = f
+            dd[i + 1] = dd[i + 1] - f * du[i]
+        } else {
+            let f = dd[i] / dl[i]
+            dd[i] = dl[i]
+            dl[i] = f
+            let t = dd[i + 1]
+            dd[i + 1] = du[i] - f * t
+            if i + 2 < m {
+                du2[i] = du[i + 1]
+                du[i + 1] = -f * du[i + 1]
+            }
+            du[i] = t
+            piv[i] = true
+        }
+    }
+    if std.f64.abs(dd[m - 1]) < 1e-300 {
+        dd[m - 1] = 1e-300
+    }
+    for i in 0..m - 1 {
+        if piv[i] {
+            let t = z[i]
+            z[i] = z[i + 1]
+            z[i + 1] = t
+        }
+        z[i + 1] = z[i + 1] - dl[i] * z[i]
+    }
+    z[m - 1] = z[m - 1] / dd[m - 1]
+    z[m - 2] = (z[m - 2] - du[m - 2] * z[m - 1]) / dd[m - 2]
+    let i = m - 2
+    while i > 0 {
+        i -= 1
+        z[i] = (z[i] - du[i] * z[i + 1] - du2[i] * z[i + 2]) / dd[i]
+    }
+}
+
+priv fn normalize(mut v: Vec<f64>) -> f64 {
+    let s = 0.0
+    for x in v {
+        s += x * x
+    }
+    let nn = std.f64.sqrt(s)
+    if nn > 0.0 {
+        for i in 0..v.len() {
+            v[i] = v[i] / nn
+        }
+    }
+    nn
+}
+
+/// The k smallest eigenpairs of the tridiagonal (a, b): values, and vectors (k rows of m).
+priv fn tri_eigs(a: [f64], b: [f64], k: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let m = a.len()
+    let lo = std.f64.MAX
+    let hi = std.f64.MIN
+    for i in 0..m {
+        let r = (if i > 0 { std.f64.abs(b[i - 1]) } else { 0.0 }) + (if i + 1 < m { std.f64.abs(b[i]) } else { 0.0 })
+        lo = std.f64.min(lo, a[i] - r)
+        hi = std.f64.max(hi, a[i] + r)
+    }
+    let scale = std.f64.max(std.f64.abs(lo), std.f64.abs(hi)) + 1e-300
+    let vals: Vec<f64> = []
+    let vecs: Vec<Vec<f64>> = []
+    let r = Rng.new(12345)
+    for j in 0..k {
+        let l = lo
+        let h = hi
+        for _ in 0..200 {
+            if h - l <= 1e-15 * scale {
+                break
+            }
+            let mid = 0.5 * (l + h)
+            if sturm(a, b, mid) > j {
+                h = mid
+            } else {
+                l = mid
+            }
+        }
+        let theta = 0.5 * (l + h)
+        let z: Vec<f64> = []
+        for _ in 0..m {
+            z.push(r.uniform() - 0.5)
+        }
+        for _ in 0..3 {
+            tri_solve(a, b, theta + 1e-13 * scale, mut z)
+            // eigenvalues this close share a space: keep the vectors apart
+            for q in 0..vecs.len() {
+                if std.f64.abs(vals[q] - theta) < 1e-7 * scale {
+                    let d = 0.0
+                    for i in 0..m {
+                        d += vecs[q][i] * z[i]
+                    }
+                    for i in 0..m {
+                        z[i] = z[i] - d * vecs[q][i]
+                    }
+                }
+            }
+            let _ = normalize(mut z)
+        }
+        vals.push(theta)
+        vecs.push(z)
+    }
+    (vals, vecs)
+}
+
+/// Lanczos with full reorthogonalisation for the k smallest eigenpairs of the Laplacian of a connected graph.
+priv fn lanczos(g: Csr, k: u64, seed: u64) -> Eig {
+    let n = g.n
+    let m = std.num.min(n, std.num.max(300, 8 * k))
+    let r = Rng.new(seed)
+    while true {
+        let q: Vec<Vec<f64>> = []
+        let a: Vec<f64> = []
+        let b: Vec<f64> = []
+        let v: Vec<f64> = []
+        for _ in 0..n {
+            v.push(r.uniform() - 0.5)
+        }
+        let _ = normalize(mut v)
+        let w: Vec<f64> = Vec.filled(n, 0.0)
+        let scale = 0.0
+        for j in 0..m {
+            lap(g, v, mut w)
+            let al = 0.0
+            for i in 0..n {
+                al += v[i] * w[i]
+            }
+            a.push(al)
+            q.push(v)
+            for _ in 0..2 {
+                for qi in q {
+                    let d = 0.0
+                    for i in 0..n {
+                        d += qi[i] * w[i]
+                    }
+                    for i in 0..n {
+                        w[i] = w[i] - d * qi[i]
+                    }
+                }
+            }
+            let be = 0.0
+            for x in w {
+                be += x * x
+            }
+            be = std.f64.sqrt(be)
+            scale = std.f64.max(scale, std.f64.abs(al) + be)
+            if j + 1 == m {
+                b.push(be)
+                break
+            }
+            let nv: Vec<f64> = Vec.filled(n, 0.0)
+            if be <= 1e-10 * scale {
+                // the Krylov space is closed: go on from a fresh direction
+                for i in 0..n {
+                    nv[i] = r.uniform() - 0.5
+                }
+                for _ in 0..2 {
+                    for qi in q {
+                        let d = 0.0
+                        for i in 0..n {
+                            d += qi[i] * nv[i]
+                        }
+                        for i in 0..n {
+                            nv[i] = nv[i] - d * qi[i]
+                        }
+                    }
+                }
+                let _ = normalize(mut nv)
+                b.push(0.0)
+            } else {
+                for i in 0..n {
+                    nv[i] = w[i] / be
+                }
+                b.push(be)
+            }
+            v = nv
+        }
+        let (vals, ys) = tri_eigs(a, b, k)
+        // residuals |b_m y_m|: settled when every one is small, or the basis spans the whole space
+        let ok = true
+        if m < n {
+            for y in ys {
+                if std.f64.abs(b[m - 1] * y[m - 1]) > 1e-6 * scale {
+                    ok = false
+                }
+            }
+        }
+        if ok || m >= n || m >= 1600 {
+            let vecs: Vec<f64> = Vec.filled(n * k, 0.0)
+            for c in 0..k {
+                for j in 0..m {
+                    let yj = ys[c][j]
+                    for i in 0..n {
+                        vecs[i * k + c] = vecs[i * k + c] + yj * q[j][i]
+                    }
+                }
+            }
+            return Eig { vals, vecs }
+        }
+        m = std.num.min(n, 2 * m)
+    }
+    Eig { vals: [], vecs: [] }
+}
+
+@derive(Copy)
+priv struct Pick {
+    val: f64
+    comp: u64
+    j: u64
+}
+
+/// The k smallest eigenpairs of the graph's Laplacian, over all its connected components (each component's zero
+/// eigenvalue counts once).
+pub fn smallest(g: Csr, k: u64) -> Eig {
+    let n = g.n
+    let comp: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let members: Vec<Vec<u64>> = []
+    for s in 0..n {
+        if comp[s] != std.u64.MAX {
+            continue
+        }
+        let c = members.len()
+        let list: Vec<u64> = [s]
+        comp[s] = c
+        let at: u64 = 0
+        while at < list.len() {
+            let u = list[at]
+            at += 1
+            for p in g.ptr[u]..g.ptr[u + 1] {
+                let w = g.col[p]
+                if comp[w] == std.u64.MAX {
+                    comp[w] = c
+                    list.push(w)
+                }
+            }
+        }
+        members.push(list)
+    }
+    let local: Vec<u64> = Vec.filled(n, 0u64)
+    let eigs: Vec<Eig> = []
+    let picks: Vec<Pick> = []
+    for c in 0..members.len() {
+        let ms = members.get_view(c) ?? return Eig { vals: [], vecs: [] }
+        for i in 0..ms.len() {
+            local[ms[i]] = i
+        }
+        let ts: Vec<Trip> = []
+        for u in ms {
+            for p in g.ptr[u]..g.ptr[u + 1] {
+                ts.push(Trip { key: local[u] * ms.len() + local[g.col[p]], v: g.val[p] })
+            }
+        }
+        let sub = from_trips(ms.len(), ts)
+        let kk = std.num.min(k, ms.len())
+        let e = if ms.len() == 1 { Eig { vals: [0.0], vecs: [1.0] } } else { lanczos(sub, kk, 7 + c) }
+        for j in 0..kk {
+            picks.push(Pick { val: e.vals[j], comp: c, j })
+        }
+        eigs.push(e)
+    }
+    picks.sort_by { x, y => if x.val < y.val { .Less } else if x.val > y.val { .Greater } else if x.comp < y.comp { .Less } else if x.comp > y.comp { .Greater } else { .Equal } }
+    let kk = std.num.min(k, picks.len())
+    let vals: Vec<f64> = []
+    let vecs: Vec<f64> = Vec.filled(n * kk, 0.0)
+    for o in 0..kk {
+        let p = picks[o]
+        vals.push(p.val)
+        let ms = members.get_view(p.comp) ?? return Eig { vals: [], vecs: [] }
+        let e = eigs.get_view(p.comp) ?? return Eig { vals: [], vecs: [] }
+        let ek = e.vals.len()
+        for i in 0..ms.len() {
+            vecs[ms[i] * kk + o] = e.vecs[i * ek + p.j]
+        }
+    }
+    Eig { vals, vecs }
+}
+
+/// The `keep`-th largest of x (x is reordered): quickselect with a three-way split.
+priv fn kth_largest(move x: Vec<f32>, keep: u64) -> f32 {
+    let target = keep - 1
+    let lo: u64 = 0
+    let hi = x.len()
+    while true {
+        let pivot = x[lo + (hi - lo) / 2]
+        // [lo, lt) above the pivot, [lt, gt) equal, [gt, hi) below
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            if x[i] > pivot {
+                let t = x[lt]
+                x[lt] = x[i]
+                x[i] = t
+                lt += 1
+                i += 1
+            } else if x[i] < pivot {
+                gt -= 1
+                let t = x[gt]
+                x[gt] = x[i]
+                x[i] = t
+            } else {
+                i += 1
+            }
+        }
+        if target < lt {
+            hi = lt
+        } else if target >= gt {
+            lo = gt
+        } else {
+            return pivot
+        }
+    }
+    x[target]
+}
+
+/// The pruned, symmetrised cosine affinity of the n embeddings (3D-Speaker's p-pruning).
+priv fn affinity(e: [f32], n: u64, d: u64) -> Csr needs { std.tasks.Tasks } {
+    let zero = std.f64.floor((1.0 - P_KEEP) * n.to_f64()).to_u64()
+    let keep = n - std.num.min(zero, n - MIN_KEEP)
+    let lin = dam.linear.Linear.from_rows(e, n, d, [])
+    let blocks: Vec<u64> = []
+    let r0: u64 = 0
+    while r0 < n {
+        blocks.push(r0)
+        r0 += ROWS
+    }
+    let parts = std.tasks.par_map(blocks, { b =>
+        let r1 = std.num.min(b + ROWS, n)
+        let s = lin.apply(e[b * d..r1 * d], r1 - b)
+        let out: Vec<Trip> = []
+        for i in b..r1 {
+            let row = s[(i - b) * n..(i - b + 1) * n]
+            let thr = kth_largest(row.to_vec(), keep)
+            let taken: u64 = 0
+            for j in 0..n {
+                if row[j] > thr {
+                    taken += 1
+                    if j != i {
+                        out.push(Trip { key: i * n + j, v: 0.5 * row[j].to_f64() })
+                        out.push(Trip { key: j * n + i, v: 0.5 * row[j].to_f64() })
+                    }
+                }
+            }
+            for j in 0..n {
+                if taken < keep && row[j] == thr {
+                    taken += 1
+                    if j != i {
+                        out.push(Trip { key: i * n + j, v: 0.5 * row[j].to_f64() })
+                        out.push(Trip { key: j * n + i, v: 0.5 * row[j].to_f64() })
+                    }
+                }
+            }
+        }
+        out
+    })
+    let ts: Vec<Trip> = []
+    for p in move parts {
+        ts.append_move(p)
+    }
+    from_trips(n, ts)
+}
+
+priv fn dist2(x: [f64], i: u64, c: [f64], j: u64, dim: u64) -> f64 {
+    let s = 0.0
+    for t in 0..dim {
+        let v = x[i * dim + t] - c[j * dim + t]
+        s += v * v
+    }
+    s
+}
+
+/// k-means++ on n points of `dim` values: the labels of the best of `restarts` runs (lowest inertia). Every
+/// cluster keeps at least one point when n >= k.
+pub fn kmeans(x: [f64], n: u64, dim: u64, k: u64, seed: u64, restarts: u64) -> Vec<u64> {
+    let r = Rng.new(seed)
+    let best: Vec<u64> = Vec.filled(n, 0u64)
+    let best_in = std.f64.MAX
+    if k <= 1 || n <= k {
+        for i in 0..n {
+            best[i] = if k <= 1 { 0 } else { i }
+        }
+        return best
+    }
+    for _ in 0..restarts {
+        let c: Vec<f64> = Vec.filled(k * dim, 0.0)
+        let first = r.next() % n
+        for t in 0..dim {
+            c[t] = x[first * dim + t]
+        }
+        let d2: Vec<f64> = []
+        for i in 0..n {
+            d2.push(dist2(x, i, c, 0, dim))
+        }
+        for j in 1..k {
+            let tot = 0.0
+            for v in d2 {
+                tot += v
+            }
+            let pick = r.next() % n
+            if tot > 0.0 {
+                let u = r.uniform() * tot
+                let acc = 0.0
+                for i in 0..n {
+                    acc += d2[i]
+                    if acc > u {
+                        pick = i
+                        break
+                    }
+                }
+            }
+            for t in 0..dim {
+                c[j * dim + t] = x[pick * dim + t]
+            }
+            for i in 0..n {
+                d2[i] = std.f64.min(d2[i], dist2(x, i, c, j, dim))
+            }
+        }
+        let lab: Vec<u64> = Vec.filled(n, std.u64.MAX)
+        for _ in 0..100 {
+            let changed = false
+            for i in 0..n {
+                let bj: u64 = 0
+                let bd = std.f64.MAX
+                for j in 0..k {
+                    let dd = dist2(x, i, c, j, dim)
+                    if dd < bd {
+                        bd = dd
+                        bj = j
+                    }
+                }
+                if lab[i] != bj {
+                    lab[i] = bj
+                    changed = true
+                }
+            }
+            // new centres; an empty cluster takes the point farthest from its centre
+            let cnt: Vec<u64> = Vec.filled(k, 0u64)
+            let nc: Vec<f64> = Vec.filled(k * dim, 0.0)
+            for i in 0..n {
+                cnt[lab[i]] = cnt[lab[i]] + 1
+                for t in 0..dim {
+                    nc[lab[i] * dim + t] = nc[lab[i] * dim + t] + x[i * dim + t]
+                }
+            }
+            for j in 0..k {
+                if cnt[j] > 0 {
+                    for t in 0..dim {
+                        c[j * dim + t] = nc[j * dim + t] / cnt[j].to_f64()
+                    }
+                }
+            }
+            for j in 0..k {
+                if cnt[j] == 0 {
+                    let far: u64 = 0
+                    let fd = -1.0
+                    for i in 0..n {
+                        let dd = dist2(x, i, c, lab[i], dim)
+                        if dd > fd && cnt[lab[i]] > 1 {
+                            fd = dd
+                            far = i
+                        }
+                    }
+                    cnt[lab[far]] = cnt[lab[far]] - 1
+                    lab[far] = j
+                    cnt[j] = 1
+                    for t in 0..dim {
+                        c[j * dim + t] = x[far * dim + t]
+                    }
+                    changed = true
+                }
+            }
+            if !changed {
+                break
+            }
+        }
+        let inertia = 0.0
+        for i in 0..n {
+            inertia += dist2(x, i, c, lab[i], dim)
+        }
+        if inertia < best_in {
+            best_in = inertia
+            best = lab
+        }
+    }
+    best
+}
+
+priv fn cos_rows(e: [f32], i: u64, j: u64, d: u64) -> f64 {
+    let s = 0.0
+    for t in 0..d {
+        s += e[i * d + t].to_f64() * e[j * d + t].to_f64()
+    }
+    s
+}
+
+/// Average-link agglomerative clustering on cosine: merges while the best average similarity is at least `stop`
+/// (k = 0), or until k clusters are left.
+priv fn ahc(e: [f32], n: u64, d: u64, k: u64) -> Vec<u64> {
+    let s: Vec<f64> = Vec.filled(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            s[i * n + j] = cos_rows(e, i, j, d)
+        }
+    }
+    let size: Vec<f64> = Vec.filled(n, 1.0)
+    let alive: Vec<bool> = Vec.filled(n, true)
+    let lab: Vec<u64> = []
+    for i in 0..n {
+        lab.push(i)
+    }
+    let left = n
+    while left > 1 {
+        if k > 0 && left <= k {
+            break
+        }
+        let ba: u64 = 0
+        let bb: u64 = 0
+        let bs = std.f64.MIN
+        for a in 0..n {
+            if !alive[a] {
+                continue
+            }
+            for b in a + 1..n {
+                if alive[b] {
+                    let avg = s[a * n + b] / (size[a] * size[b])
+                    if avg > bs {
+                        bs = avg
+                        ba = a
+                        bb = b
+                    }
+                }
+            }
+        }
+        if k == 0 && bs < AHC_STOP {
+            break
+        }
+        for x in 0..n {
+            s[ba * n + x] = s[ba * n + x] + s[bb * n + x]
+        }
+        for x in 0..n {
+            s[x * n + ba] = s[ba * n + x]
+        }
+        size[ba] = size[ba] + size[bb]
+        alive[bb] = false
+        for i in 0..n {
+            if lab[i] == bb {
+                lab[i] = ba
+            }
+        }
+        left -= 1
+    }
+    lab
+}
+
+/// Centroids (sums of the embeddings, then unit length) of the clusters 0..k.
+priv fn centroids(e: [f32], n: u64, d: u64, lab: [u64], k: u64) -> Vec<f64> {
+    let c: Vec<f64> = Vec.filled(k * d, 0.0)
+    for i in 0..n {
+        for t in 0..d {
+            c[lab[i] * d + t] = c[lab[i] * d + t] + e[i * d + t].to_f64()
+        }
+    }
+    for j in 0..k {
+        let s = 0.0
+        for t in 0..d {
+            s += c[j * d + t] * c[j * d + t]
+        }
+        let nn = std.f64.sqrt(s)
+        if nn > 0.0 {
+            for t in 0..d {
+                c[j * d + t] = c[j * d + t] / nn
+            }
+        }
+    }
+    c
+}
+
+/// Labels 0..K-1 in order of first appearance.
+pub fn renumber(lab: [u64]) -> Vec<u64> {
+    let m: Map<u64, u64> = Map.new()
+    let out: Vec<u64> = []
+    for l in lab {
+        if !m.contains(l) {
+            m.insert(l, m.len())
+        }
+        out.push(m.lookup(l) ?? 0)
+    }
+    out
+}
+
+/// 3D-Speaker's post-processing: small clusters join the nearest big one, then near-duplicate clusters merge.
+priv fn post(e: [f32], n: u64, d: u64, lab0: [u64]) -> Vec<u64> {
+    let lab = renumber(lab0)
+    let k: u64 = 0
+    for l in lab {
+        k = std.num.max(k, l + 1)
+    }
+    let cnt: Vec<u64> = Vec.filled(k, 0u64)
+    for l in lab {
+        cnt[l] = cnt[l] + 1
+    }
+    let major: Vec<u64> = []
+    for j in 0..k {
+        if cnt[j] > MINOR {
+            major.push(j)
+        }
+    }
+    if major.is_empty() {
+        return Vec.filled(n, 0u64)
+    }
+    if major.len() < k {
+        let c = centroids(e, n, d, lab, k)
+        for i in 0..n {
+            if cnt[lab[i]] > MINOR {
+                continue
+            }
+            let bj = major[0]
+            let bs = std.f64.MIN
+            for j in major {
+                let s = 0.0
+                for t in 0..d {
+                    s += e[i * d + t].to_f64() * c[j * d + t]
+                }
+                if s > bs {
+                    bs = s
+                    bj = j
+                }
+            }
+            lab[i] = bj
+        }
+        lab = renumber(lab)
+    }
+    while true {
+        let kk: u64 = 0
+        for l in lab {
+            kk = std.num.max(kk, l + 1)
+        }
+        if kk < 2 {
+            break
+        }
+        let c = centroids(e, n, d, lab, kk)
+        let ba: u64 = 0
+        let bb: u64 = 0
+        let bs = std.f64.MIN
+        for a in 0..kk {
+            for b in a + 1..kk {
+                let s = 0.0
+                for t in 0..d {
+                    s += c[a * d + t] * c[b * d + t]
+                }
+                if s > bs {
+                    bs = s
+                    ba = a
+                    bb = b
+                }
+            }
+        }
+        if bs < MERGE {
+            break
+        }
+        for i in 0..n {
+            if lab[i] == bb {
+                lab[i] = ba
+            }
+        }
+        lab = renumber(lab)
+    }
+    lab
+}
+
+/// The speaker count from the eigenvalues: 1 + the place of the largest gap, at most `most`.
+pub fn eigengap(vals: [f64], most: u64) -> u64 {
+    if vals.len() < 2 {
+        return 1
+    }
+    let lim = std.num.min(vals.len() - 1, std.num.max(most, 1))
+    let bi: u64 = 0
+    let bg = std.f64.MIN
+    for i in 0..lim {
+        let gap = vals[i + 1] - vals[i]
+        if gap > bg {
+            bg = gap
+            bi = i
+        }
+    }
+    bi + 1
+}
+
+/// A speaker label (0..K-1, by first appearance) for each of the n embeddings (rows of DIM, unit length).
+pub fn cluster(e: [f32], n: u64, o: Options) -> Vec<u64> needs { std.tasks.Tasks } {
+    let d = dam.speakers.campp.DIM
+    if n == 0 {
+        return []
+    }
+    if n == 1 || o.speakers == 1 {
+        return Vec.filled(n, 0u64)
+    }
+    let lab: Vec<u64> = []
+    if n < AHC_MAX {
+        lab = ahc(e, n, d, o.speakers)
+    } else {
+        let g = affinity(e, n, d)
+        let eig = smallest(g, std.num.min(EIGS, n))
+        let ne = eig.vals.len()
+        let k = if o.speakers > 0 { std.num.min(o.speakers, n) } else { eigengap(eig.vals, o.max_speakers) }
+        let f: Vec<f64> = Vec.filled(n * k, 0.0)
+        for i in 0..n {
+            for j in 0..std.num.min(k, ne) {
+                f[i * k + j] = eig.vecs[i * ne + j]
+            }
+        }
+        lab = kmeans(f, n, k, k, 0, 10)
+    }
+    if o.speakers == 0 {
+        return post(e, n, d, lab)
+    }
+    renumber(lab)
+}
