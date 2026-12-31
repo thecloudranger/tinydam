@@ -1,0 +1,263 @@
+/// The transducer's prediction network and joiner, and TDT greedy decoding (port of model.rs `Lstm`, `Emb`,
+/// `Model::decoder_y` / `decoder_out` / `advance` / `greedy_tdt`, `Decoding`). The prediction network is the
+/// stateless convolution over the last `context` tokens plus a gated LSTM over the whole history; the per-language
+/// vector `lang_dec` is added to its output; the joiner's output rows are the language's (shared block + English
+/// block + the language's own block).
+namespace dam.decoder
+
+/// Most zero-duration tokens on one frame before it is forced on (model.rs `TDT_MAX_SYM`).
+const TDT_MAX_SYM: u64 = 5
+
+pub struct Decoder {
+    emb_q: Vec<f32>
+    emb_s: Vec<f32>
+    dec_dim: u64
+    context: u64
+    conv: Vec<f32>
+    ih: dam.linear.Linear
+    hh: dam.linear.Linear
+    proj: dam.linear.Linear
+    gate: f32
+    hidden: u64
+    lang_dec: Vec<Vec<f32>>
+    j_enc: dam.linear.Linear
+    j_dec: dam.linear.Linear
+    j_out: Vec<dam.linear.Linear>
+    j_ids: Vec<Vec<u64>>
+    dur: dam.linear.Linear
+}
+
+/// Decoder state: the token history, its projected output and the LSTM state.
+pub struct State {
+    ctx: Vec<u64>
+    out: Vec<f32>
+    h: Vec<f32>
+    c: Vec<f32>
+    lang: u64
+    run: u64
+}
+
+/// A recognized token: vocabulary id and output frame (40 ms).
+@derive(Copy)
+pub struct Token {
+    id: u64
+    frame: u64
+}
+
+pub fn load(z: dam.tzf.Tzf) -> Decoder fails { dam.tzf.BadModel } {
+    let bad = dam.tzf.BadModel { what: "model file: the decoder has an unexpected shape" }
+    let n = z.setting("n_langs", 1, 256)?
+    let context = z.setting("context", 1, 16)?
+    if z.cfg.contains("dec_conv2_k") || !z.has("decoder.lstm.weight_ih_l0") || !z.has("joiner.duration_linear.weight") {
+        fail dam.tzf.BadModel { what: "model file: tinydam reads LSTM + TDT models without a second decoder convolution" }
+    }
+    let dd = z.dims("decoder.embedding.weight")?
+    if dd.len() < 2 || !z.per_row("decoder.embedding.weight", dd[1]) {
+        fail bad
+    }
+    let vocab_rows = dd[0]
+    let dec_dim = dd[1]
+    let (emb_q, emb_s) = z.row_codes("decoder.embedding.weight")?
+    let conv = z.vec("decoder.conv.weight", dec_dim * 4 * context)?
+    let b2 = z.values("decoder.lstm.bias_hh_l0")?
+    let hidden = b2.len() / 4
+    let b1 = z.vec("decoder.lstm.bias_ih_l0", 4 * hidden)?
+    let bsum: Vec<f32> = []
+    for i in 0..4 * hidden {
+        bsum.push(b1[i] + b2[i])
+    }
+    let ih = dam.linear.Linear.from_rows(z.vec("decoder.lstm.weight_ih_l0", 4 * hidden * dec_dim)?, 4 * hidden, dec_dim, bsum)
+    let hh = dam.linear.Linear.from_rows(z.vec("decoder.lstm.weight_hh_l0", 4 * hidden * hidden)?, 4 * hidden, hidden, [])
+    let proj = dam.linear.Linear.from_rows(z.vec("decoder.lstm_proj.weight", dec_dim * hidden)?, dec_dim, hidden, [])
+    let gate = z.scalar("decoder.lstm_gate_m.g")?
+    let lang_dec: Vec<Vec<f32>> = []
+    if z.has("lang_dec.weight") {
+        let ld = z.values("lang_dec.weight")?
+        if ld.len() < n * dec_dim {
+            fail bad
+        }
+        for k in 0..n {
+            lang_dec.push(ld.slice(k * dec_dim, (k + 1) * dec_dim))
+        }
+    }
+    let shared = z.setting("shared", 0, 65536)?
+    let size = z.setting("lang_size", 0, 65536)?
+    let j_enc = dam.encoder.load_linear(z, "joiner.encoder_proj", true)?
+    let jdim = j_enc.n
+    let jd = z.dims("joiner.output_linear.weight")?
+    let vocab = jd[0]
+    if vocab == 0 || shared + n * size > vocab || vocab > vocab_rows || !z.per_row("joiner.output_linear.weight", jdim) {
+        fail bad
+    }
+    let (jq, js) = z.row_codes("joiner.output_linear.weight")?
+    let jb = z.vec("joiner.output_linear.bias", vocab)?
+    let first_all = if z.cfg.get_view("first_block_all") is .Some(v) { v != 0 } else { true }
+    // languages that own letters of the shared block (lang.K.own): not read, none of tinydam's models set it
+    let j_out: Vec<dam.linear.Linear> = []
+    let j_ids: Vec<Vec<u64>> = []
+    for k in 0..n {
+        let first = if first_all || k == 0 { shared + size } else { shared }
+        let ids: Vec<u64> = []
+        for i in 0..first {
+            ids.push(i)
+        }
+        if k != 0 {
+            for i in shared + k * size..shared + (k + 1) * size {
+                ids.push(i)
+            }
+        }
+        let q: Vec<f32> = Vec.with_capacity(ids.len() * jdim)
+        let s: Vec<f32> = []
+        let b: Vec<f32> = []
+        for id in ids {
+            for p in 0..jdim {
+                q.push(jq[id * jdim + p])
+            }
+            s.push(js[id])
+            b.push(jb[id])
+        }
+        j_out.push(dam.linear.Linear.from_codes(q, s, ids.len(), jdim, b))
+        j_ids.push(ids)
+    }
+    let j_dec = dam.encoder.load_linear(z, "joiner.decoder_proj", true)?
+    let dur = dam.encoder.load_linear(z, "joiner.duration_linear", true)?
+    Decoder { emb_q, emb_s, dec_dim, context, conv, ih, hh, proj, gate, hidden, lang_dec, j_enc, j_dec, j_out, j_ids, dur }
+}
+
+/// Embedding of token `id` (int8 codes times the row's scale).
+priv fn emb_row(dc: Decoder, id: u64) -> Vec<f32> {
+    let d = dc.dec_dim
+    let sc = dc.emb_s[id]
+    let out: Vec<f32> = Vec.filled(d, 0.0f32)
+    for c in 0..d {
+        out[c] = dc.emb_q[id * d + c] * sc
+    }
+    out
+}
+
+/// Grouped convolution (groups of 4 channels) over the last `context` embeddings, ReLU (model.rs `decoder_y`
+/// with kernels.rs `dec_conv_g4`: per output, one fused chain over taps, then the group's 4 inputs).
+priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> {
+    let d = dc.dec_dim
+    let c = dc.context
+    let rows: Vec<f32> = Vec.filled(c * d, 0.0f32)
+    let n = ctx.len()
+    for idx in 0..c {
+        let r = emb_row(dc, ctx[n - c + idx])
+        for j in 0..d {
+            rows[idx * d + j] = r[j]
+        }
+    }
+    let y: Vec<f32> = Vec.filled(d, 0.0f32)
+    for o in 0..d {
+        let g = o / 4
+        let a = 0.0f32
+        for k in 0..c {
+            for i in 0..4 {
+                a = std.f32.fma(dc.conv[(o * 4 + i) * c + k], rows[k * d + g * 4 + i], a)
+            }
+        }
+        y[o] = if a > 0.0f32 { a } else { 0.0f32 }
+    }
+    y
+}
+
+/// One step of torch.nn.LSTM (gates i, f, g, o) on input x (model.rs `Lstm::step`).
+priv fn lstm_step(dc: Decoder, x: [f32], mut h: Vec<f32>, mut c: Vec<f32>) {
+    let n = dc.hidden
+    let g = dc.ih.apply(x, 1)
+    let r = dc.hh.apply(h, 1)
+    for j in 0..4 * n {
+        g[j] = g[j] + r[j]
+    }
+    for j in 0..n {
+        let ig = dam.num.sigmoid(g[j])
+        let fg = dam.num.sigmoid(g[n + j])
+        let gg = dam.num.tanh(g[2 * n + j])
+        let og = dam.num.sigmoid(g[3 * n + j])
+        c[j] = fg * c[j] + ig * gg
+        h[j] = og * dam.num.tanh(c[j])
+    }
+}
+
+/// The joiner's decoder projection of the prediction network output (model.rs `decoder_out`).
+priv fn decoder_out(dc: Decoder, ctx: [u64], h: [f32], lang: u64) -> Vec<f32> {
+    let y = decoder_y(dc, ctx)
+    let p = dc.proj.apply(h, 1)
+    for j in 0..dc.dec_dim {
+        y[j] = y[j] + dc.gate * p[j]
+    }
+    if lang < dc.lang_dec.len() {
+        let v = dc.lang_dec[lang]
+        for j in 0..dc.dec_dim {
+            y[j] = y[j] + v[j]
+        }
+    }
+    dc.j_dec.apply(y, 1)
+}
+
+/// The start state: blank history; the LSTM has seen blank (model.rs `Decoding::new`).
+pub fn Decoder.start(dc: Decoder, lang: u64) -> State {
+    let ctx: Vec<u64> = Vec.filled(dc.context, 0)
+    let h: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
+    let c: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
+    lstm_step(dc, emb_row(dc, 0), mut h, mut c)
+    let out = decoder_out(dc, ctx, h, lang)
+    State { ctx, out, h, c, lang, run: 0 }
+}
+
+/// Emit `id`: extend the history, step the LSTM, recompute the output (model.rs `advance`).
+priv fn advance(dc: Decoder, mut st: State, id: u64) {
+    st.ctx.push(id)
+    lstm_step(dc, emb_row(dc, id), mut st.h, mut st.c)
+    st.out = decoder_out(dc, st.ctx, st.h, st.lang)
+}
+
+/// First index of the largest value of v[from..].
+priv fn argmax(v: [f32], from: u64) -> u64 {
+    let a = from
+    for j in from..v.len() {
+        if v[j] > v[a] {
+            a = j
+        }
+    }
+    a
+}
+
+/// TDT greedy over `t` encoder frames (model.rs `greedy_tdt`): after a token or blank the frame moves on by the
+/// predicted duration (a blank by at least 1; after TDT_MAX_SYM zero-duration tokens in a row by 1).
+pub fn Decoder.greedy(dc: Decoder, enc: [f32], t: u64, lang: u64) -> Vec<Token> {
+    let st = dc.start(lang)
+    let ep = dc.j_enc.apply(enc, t)
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let toks: Vec<Token> = []
+    let h: Vec<f32> = Vec.filled(jd, 0.0f32)
+    let i: u64 = 0
+    while i < t {
+        for c in 0..jd {
+            h[c] = dam.num.tanh(ep[i * jd + c] + st.out[c])
+        }
+        let logit = out.apply(h, 1)
+        let dl = dc.dur.apply(h, 1)
+        let best = argmax(logit, 0)
+        let id = ids[best]
+        let d: u64 = 0
+        if id == 0 {
+            d = argmax(dl, 1)
+            st.run = 0
+        } else {
+            d = argmax(dl, 0)
+            toks.push(Token { id, frame: i })
+            advance(dc, mut st, id)
+            st.run = if d == 0 { st.run + 1 } else { 0 }
+            if st.run >= TDT_MAX_SYM {
+                d = 1
+                st.run = 0
+            }
+        }
+        i += d
+    }
+    toks
+}
