@@ -26,6 +26,17 @@ priv fn open_gpu() -> bool needs { std.sys.Env, std.sys.Stdio, dam.gpu.Metal } {
     true
 }
 
+/// The samples of a WAV file (empty, after a message, if it is not one tinydam reads); its bytes are freed here.
+priv fn read_audio(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let wb = std.sys.Fs.read(path)?
+    dam.wav.decode(wb) catch {
+        dam.wav.BadWav { what } => {
+            std.sys.Stdio.eprintln("tinydam: $path: $what")
+            []
+        }
+    }
+}
+
 priv fn ms(ns: u64) -> u64 {
     ns / 1_000_000
 }
@@ -90,12 +101,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             return 1
         }
     }
-    let wb = std.sys.Fs.read(pos[2])?
-    let audio = dam.wav.decode(wb) catch {
-        dam.wav.BadWav { what } => {
-            std.sys.Stdio.eprintln("tinydam: ${pos[2]}: $what")
-            return 1
-        }
+    let audio = read_audio(pos[2])?
+    if audio.is_empty() {
+        return 1
     }
     if cmd == "compare" {
         let cm = dam.asr.load(move cmb) catch {
