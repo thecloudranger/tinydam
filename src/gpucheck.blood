@@ -84,5 +84,44 @@ pub fn run() -> u64 needs { dam.gpu.Metal, std.sys.Stdio } {
             std.sys.Stdio.eprintln("op $op: all $n equal")
         }
     }
-    bad_ops
+    bad_ops + mma(a, b, c)
+}
+
+/// Whether simdgroup_matrix multiply-accumulate rounds like one fused chain per output over k in order.
+priv fn mma(a: [f32], b: [f32], c: [f32]) -> u64 needs { dam.gpu.Metal, std.sys.Stdio } {
+    let k = dam.gpu.Metal.kernel("mma_test")
+    let kk: u64 = 64
+    let g: u64 = 1024
+    let ga = dam.gpu.from(a[0..g * 8 * kk])
+    let gb = dam.gpu.from(b[0..g * 8 * kk])
+    let gc = dam.gpu.from(c[0..g * 64])
+    let go = dam.gpu.alloc(g * 64)
+    dam.gpu.run1(k, [ga.h, gb.h, gc.h, go.h], [kk.to_u32()], g, 32)
+    dam.gpu.Metal.commit()
+    let _ = dam.gpu.Metal.wait()
+    let out = go.get(0, g * 64)
+    let diff: u64 = 0
+    let unfused: u64 = 0
+    for q in 0..g {
+        for i in 0..8 {
+            for j in 0..8 {
+                let acc = c[q * 64 + i * 8 + j]
+                let acc2 = acc
+                for p in 0..kk {
+                    let x = a[q * 8 * kk + i * kk + p]
+                    let y = b[q * 8 * kk + p * 8 + j]
+                    acc = std.f32.fma(x, y, acc)
+                    acc2 = acc2 + x * y
+                }
+                if acc.to_bits() != out[q * 64 + i * 8 + j].to_bits() {
+                    diff += 1
+                }
+                if acc2.to_bits() != out[q * 64 + i * 8 + j].to_bits() {
+                    unfused += 1
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("simdgroup_matrix: $diff of ${g * 64} differ from one fused chain, $unfused from unfused")
+    if diff == 0 { 0 } else { 1 }
 }

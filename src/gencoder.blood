@@ -23,6 +23,9 @@ pub struct Ks {
     conv_dw: i32
     conv3: i32
     convnext_dw: i32
+    im2col: i32
+    zero_span: i32
+    gemm_mma: i32
 }
 
 /// A Linear: weights n x k (row-major), bias (or none). `q8`: also int8 codes and row scales, for few rows.
@@ -111,6 +114,8 @@ pub struct Run {
     busy: Vec<bool>
     pe_t: Vec<u64>
     pe: Vec<dam.gpu.Buf>
+    /// use the simdgroup-matrix GEMM where it applies
+    mma: bool
 }
 
 // ------------------------------------------------------------------------------------------- loading
@@ -137,11 +142,14 @@ pub fn kernels() -> Ks needs { dam.gpu.Metal } {
         conv_dw: kn("conv_dw"),
         conv3: kn("conv3"),
         convnext_dw: kn("convnext_dw"),
+        im2col: kn("im2col"),
+        zero_span: kn("zero_span"),
+        gemm_mma: kn("gemm_mma"),
     }
 }
 
 pub fn Ks.all_found(k: Ks) -> bool {
-    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw]
+    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma]
     for x in v {
         if x < 0 {
             return false
@@ -151,7 +159,7 @@ pub fn Ks.all_found(k: Ks) -> bool {
 }
 
 pub fn Run.new(ks: Ks) -> Run {
-    Run { ks, bufs: [], busy: [], pe_t: [], pe: [] }
+    Run { ks, bufs: [], busy: [], pe_t: [], pe: [], mma: true }
 }
 
 /// Every buffer of the run back to the system.
@@ -413,9 +421,12 @@ priv fn gm(m: u64, n: u64, k: u64) -> Gm {
 }
 
 priv fn gemm(r: Run, nn: bool, a: dam.gpu.Buf, b: dam.gpu.Buf, bias: dam.gpu.Buf, scale: dam.gpu.Buf, c: dam.gpu.Buf, res: dam.gpu.Buf, g: Gm) needs { dam.gpu.Metal } {
-    let k = if nn { r.ks.gemm_nn } else { r.ks.gemm_nt }
+    let mma = !nn && g.k % 8 == 0 && r.mma
+    let k = if nn { r.ks.gemm_nn } else if mma { r.ks.gemm_mma } else { r.ks.gemm_nt }
     let p: Vec<u32> = [u(g.m), u(g.n), u(g.k), u(g.lda), u(g.ldb), u(g.ldc), u(g.aoff), u(g.boff), u(g.coff), u(g.zh), u(g.a_zb), u(g.a_zh), u(g.b_zb), u(g.b_zh), u(g.c_zb), u(g.c_zh), u(g.flags), u(g.rpp), u(g.blk), u(g.roff), u(g.r_zb)]
-    dam.gpu.run3(k, [a.h, b.h, bias.h, scale.h, c.h, res.h], p, (g.n + 63) / 64, (g.m + 63) / 64, g.zb * g.zh, 16, 16)
+    let tx: u64 = if mma { 128 } else { 16 }
+    let ty: u64 = if mma { 1 } else { 16 }
+    dam.gpu.run3(k, [a.h, b.h, bias.h, scale.h, c.h, res.h], p, (g.n + 63) / 64, (g.m + 63) / 64, g.zb * g.zh, tx, ty)
 }
 
 /// out = x W^T + b over `rows` rows; `flags` adds SwooshL/R (in blocks of `blk` values of pieces of `rpp` rows)
@@ -580,16 +591,32 @@ priv fn stack_forward(mut r: Run, st: GStack, x: dam.gpu.Buf, nb: u64, t: u64, p
 
 // ------------------------------------------------------------------------------------------- front end
 
-/// conv3 of dam.encoder over the batch: (pieces x t x f x cin) -> (pieces x (to + 2 pad) x fo x n).
+/// conv3 of dam.encoder over the batch: (pieces x t x f x cin) -> (pieces x (to + 2 pad) x fo x n), by im2col
+/// rows and the GEMM (SwooshR in the CPU path's blocks of tb image rows).
 priv fn conv3(mut r: Run, x: dam.gpu.Buf, nb: u64, t: u64, f: u64, cin: u64, l: GLin, st: u64, sf: u64, pf: u64, pad: u64) -> (dam.gpu.Buf, u64, u64) needs { dam.gpu.Metal } {
     let to = (t - 3) / st + 1
     let fo = (f + 2 * pf - 3) / sf + 1
     let tb = std.num.max(262_144 / (fo * 9 * cin), 1)
     let n = l.n
-    let total = nb * (to + 2 * pad) * fo * n
-    let y = take(mut r, total)
-    let p: Vec<u32> = [u(nb), u(t), u(f), u(cin), u(st), u(sf), u(pf), u(to), u(fo), u(n), u(pad), u(tb * fo * n)]
-    ew(r.ks.conv3, [x.h, l.w.h, l.b.h, y.h], p, total)
+    let kk = 9 * cin
+    let col = take(mut r, nb * to * fo * kk)
+    ew(r.ks.im2col, [x.h, col.h], [u(nb), u(t), u(f), u(cin), u(st), u(sf), u(pf), u(to), u(fo)], nb * to * fo * kk)
+    let per = (to + 2 * pad) * fo * n
+    let y = take(mut r, nb * per)
+    if pad > 0 {
+        let span = pad * fo * n
+        ew(r.ks.zero_span, [y.h], [u(nb), u(per), 0, u(span)], nb * span)
+        ew(r.ks.zero_span, [y.h], [u(nb), u(per), u((pad + to) * fo * n), u(span)], nb * span)
+    }
+    let g = gm(to * fo, n, kk)
+    g.flags = G_BIAS | G_SWR
+    g.zb = nb
+    g.a_zb = to * fo * kk
+    g.coff = pad * fo * n
+    g.c_zb = per
+    g.blk = tb * fo * n
+    gemm(r, false, col, l.w, l.b, l.b, y, y, g)
+    give(mut r, col)
     (y, to, fo)
 }
 

@@ -183,12 +183,13 @@ priv fn gpu_batch(e: dam.gencoder.GEncoder, mut r: dam.gencoder.Run, audio: [f32
 }
 
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass.
-pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal } {
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal } {
     if m.gpu.is_empty() {
         return ""
     }
     let e = m.gpu[0]
     let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    r.mma = mma
     let n = piece_count(audio.len())
     let full = audio.len() / PIECE
     let jd = e.joiner_dim()

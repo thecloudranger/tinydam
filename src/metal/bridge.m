@@ -28,6 +28,12 @@ static int profile;
 static double prof_time[MAX_PIPES];
 static uint64_t prof_count[MAX_PIPES];
 static double gpu_total;
+// profile mode, GEMMs: time per kernel and shape (M, N, K)
+#define MAX_SHAPES 256
+static struct { int k; uint32_t m, n, kk; double t; uint64_t runs; } shapes[MAX_SHAPES];
+static int nshapes;
+static uint32_t cur_shape[3];
+static int cur_is_gemm;
 
 // 0: ready; 1: no Metal device; 2: the kernels did not compile
 int32_t dam_mtl_open(int32_t prof) {
@@ -114,6 +120,21 @@ static void flush_one(int k) {
     double t = cmd.GPUEndTime - cmd.GPUStartTime;
     prof_time[k] += t;
     prof_count[k] += 1;
+    if (cur_is_gemm) {
+        int i = 0;
+        while (i < nshapes && !(shapes[i].k == k && shapes[i].m == cur_shape[0] && shapes[i].n == cur_shape[1] && shapes[i].kk == cur_shape[2])) i++;
+        if (i == nshapes && nshapes < MAX_SHAPES) {
+            shapes[i].k = k;
+            shapes[i].m = cur_shape[0];
+            shapes[i].n = cur_shape[1];
+            shapes[i].kk = cur_shape[2];
+            nshapes++;
+        }
+        if (i < nshapes) {
+            shapes[i].t += t;
+            shapes[i].runs += 1;
+        }
+    }
     gpu_total += t;
     enc = nil;
     cmd = nil;
@@ -134,7 +155,11 @@ void dam_mtl_run(int32_t k, const uint64_t *bufs, size_t nb, const uint32_t *par
     if (np) [enc setBytes:params length:np * 4 atIndex:nb];
     else [enc setBytes:&zero length:4 atIndex:nb];
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
-    if (profile) flush_one(k);
+    if (profile) {
+        cur_is_gemm = strncmp(pipe_names[k], "gemm", 4) == 0 && np >= 3;
+        if (cur_is_gemm) memcpy(cur_shape, params, 12);
+        flush_one(k);
+    }
 }
 
 // Send the recorded work to the GPU (returns at once).
@@ -170,5 +195,11 @@ void dam_mtl_report(void) {
     fprintf(stderr, "GPU time per kernel (profile mode: one command buffer per dispatch)\n");
     for (int i = 0; i < npipes; i++) {
         if (prof_count[i]) fprintf(stderr, "  %-16s %9.1f ms %8llu runs\n", pipe_names[i], prof_time[i] * 1e3, (unsigned long long)prof_count[i]);
+    }
+    fprintf(stderr, "GEMM shapes (kernel M N K: ms, runs, GFLOP/s)\n");
+    for (int i = 0; i < nshapes; i++) {
+        double fl = 2.0 * shapes[i].m * shapes[i].n * shapes[i].kk * shapes[i].runs;
+        fprintf(stderr, "  shape %-10s %7u %5u %5u: %8.1f ms %6llu runs %7.0f\n", pipe_names[shapes[i].k], shapes[i].m, shapes[i].n, shapes[i].kk,
+                shapes[i].t * 1e3, (unsigned long long)shapes[i].runs, fl / shapes[i].t / 1e9);
     }
 }

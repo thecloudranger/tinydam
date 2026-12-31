@@ -110,7 +110,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t1 = std.perf.now_ns()
     let tm = dam.asr.Times.new()
-    let text = if use_gpu { model.transcribe_gpu(audio, k, batch, mut tm) } else { model.transcribe(audio, k) }
+    let text = if use_gpu { model.transcribe_gpu(audio, k, batch, std.sys.Env.var("TINYDAM_NOMMA").is_none(), mut tm) } else { model.transcribe(audio, k) }
     let t2 = std.perf.now_ns()
     std.sys.Stdio.write_out("$text\n")?
     if std.sys.Env.var("TINYDAM_TIMES") is .Some(_) {

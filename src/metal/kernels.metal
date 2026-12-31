@@ -472,3 +472,116 @@ kernel void convnext_dw(device const float *rows [[buffer(0)]], device const flo
     }
     out[g] = y;
 }
+
+// im2col rows for conv3: per piece (to * fo) rows of 9 cin values, tap-major, zeros outside the image.
+// p: pieces, t, f, cin, st, sf, pf, to, fo
+kernel void im2col(device const float *x [[buffer(0)]], device float *col [[buffer(1)]], constant uint *p [[buffer(2)]],
+                   uint g [[thread_position_in_grid]]) {
+    uint t = p[1], f = p[2], cin = p[3], st = p[4], sf = p[5], pf = p[6], to = p[7], fo = p[8];
+    uint kk = 9 * cin;
+    uint per = to * fo * kk;
+    if (g >= p[0] * per) return;
+    uint b = g / per, q = g % per;
+    uint pk = q % kk, rr = q / kk;
+    uint j = rr % fo, i = rr / fo;
+    uint tap = pk / cin, ci = pk % cin;
+    uint a = tap / 3, bb = tap % 3;
+    uint tt = i * st + a;
+    int ff = int(j * sf + bb) - int(pf);
+    col[g] = (ff >= 0 && uint(ff) < f) ? x[(ulong)b * t * f * cin + (tt * f + uint(ff)) * cin + ci] : 0.0f;
+}
+
+// Zero `count` values at `off` of every piece of `per` values. p: pieces, per, off, count
+kernel void zero_span(device float *x [[buffer(0)]], constant uint *p [[buffer(1)]], uint g [[thread_position_in_grid]]) {
+    if (g >= p[0] * p[3]) return;
+    x[(g / p[3]) * p[1] + p[2] + g % p[3]] = 0.0f;
+}
+
+// Self-test of simdgroup_matrix: C (8 x 8) = sum over k of A (8 x K) B (K x 8), 8 k at a time, from C = c0.
+kernel void mma_test(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]], device const float *C0 [[buffer(2)]],
+                     device float *C [[buffer(3)]], constant uint *p [[buffer(4)]], uint g [[threadgroup_position_in_grid]]) {
+    uint K = p[0];
+    device const float *a = A + g * 8 * K;
+    device const float *b = B + g * 8 * K;
+    simdgroup_float8x8 c;
+    simdgroup_load(c, C0 + g * 64, 8);
+    for (uint k = 0; k < K; k += 8) {
+        simdgroup_float8x8 x, y;
+        simdgroup_load(x, a + k, K);
+        simdgroup_load(y, b + k * 8, 8);
+        simdgroup_multiply_accumulate(c, x, y, c);
+    }
+    simdgroup_store(c, C + g * 64, 8);
+}
+
+// ----------------------------------------------------------------------------------------------- GEMM, simdgroup
+// C = A B^T like gemm_nt, with simdgroup_matrix (each multiply-accumulate is a fused chain over its 8 k in order;
+// checked by gpu-selftest), for K a multiple of 8. 64 x 64 tiles, 4 simdgroups of 32 x 32.
+kernel void gemm_mma(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],
+                     device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],
+                     device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float As[64][BK + 4];
+    threadgroup float Bs[64][BK + 4];
+    threadgroup float St[4][64];
+    uint z = tg.z;
+    uint zb = z / p.zh, zi = z % p.zh;
+    device const float *a = A + p.aoff + zb * p.a_zb + zi * p.a_zh;
+    device const float *b = B + p.boff + zb * p.b_zb + zi * p.b_zh;
+    uint m0 = tg.y * 64, n0 = tg.x * 64;
+    bool q8 = (p.flags & G_Q8) != 0;
+    uint sm = (sg / 2) * 32, sn = (sg % 2) * 32;
+    threadgroup float *st = St[sg];
+    // start values: the bias of each column (0 for QuantF codes or no bias), staged through an 8 x 8 tile
+    simdgroup_float8x8 acc[4][4];
+    for (uint j = 0; j < 4; j++) {
+        for (uint q = lane; q < 64; q += 32) {
+            uint n = n0 + sn + j * 8 + q % 8;
+            st[q] = (!q8 && (p.flags & G_BIAS) && n < p.N) ? bias[n] : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 init;
+        simdgroup_load(init, st, 8);
+        for (uint i = 0; i < 4; i++) acc[i][j] = init;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = lid; q < 64 * BK; q += 128) {
+            uint r = q / BK, kk = q % BK;
+            uint k = k0 + kk, m = m0 + r, n = n0 + r;
+            As[r][kk] = (m < p.M && k < p.K) ? a[m * p.lda + k] : 0.0f;
+            Bs[r][kk] = (n < p.N && k < p.K) ? b[n * p.ldb + k] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint kl = min((uint)BK, p.K - k0);
+        _Pragma("clang loop unroll(full)") for (uint kk = 0; kk < BK; kk += 8) {
+            if (kk >= kl) break;
+            simdgroup_float8x8 x[4], y[4];
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) simdgroup_load(x[i], &As[sm + i * 8][kk], BK + 4);
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_load(y[j], &Bs[sn + j * 8][kk], BK + 4, ulong2(0, 0), true);
+            _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++)
+                _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], x[i], y[j], acc[i][j]);
+        }
+    }
+    device float *c = C + p.coff + zb * p.c_zb + zi * p.c_zh;
+    device const float *rr = R + p.roff + zb * p.r_zb + zi * p.c_zh;
+    for (uint i = 0; i < 4; i++) {
+        for (uint j = 0; j < 4; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                uint m = m0 + sm + i * 8 + q / 8, n = n0 + sn + j * 8 + q % 8;
+                if (m < p.M && n < p.N) {
+                    float v = st[q];
+                    if (q8) v = fma(v, scale[n], (p.flags & G_BIAS) ? bias[n] : 0.0f);
+                    if (p.flags & (G_SWL | G_SWR)) v = swoosh_at(v, (m % p.rpp) * p.N + n, p.rpp * p.N, p.blk, (p.flags & G_SWL) != 0);
+                    if (p.flags & G_RESID) v = rr[m * p.ldc + n] + v;
+                    c[m * p.ldc + n] = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
