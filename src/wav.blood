@@ -1,0 +1,53 @@
+/// WAV reader: 16 kHz mono 16-bit PCM to f32 samples in [-1, 1) (s / 32768).
+namespace dam.wav
+
+pub struct BadWav {
+    what: str
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    u16_at(b, at) | (u16_at(b, at + 2) << 16)
+}
+
+/// Samples of a RIFF/WAVE file's `data` chunk; the `fmt ` chunk must say PCM, 1 channel, 16 kHz, 16 bits.
+pub fn decode(b: [u8]) -> Vec<f32> fails { BadWav } {
+    if b.len() < 12 || !(b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'A' && b[10] == 'V' && b[11] == 'E') {
+        fail BadWav { what: "not a RIFF/WAVE file" }
+    }
+    let at: u64 = 12
+    let fmt_ok = false
+    while at + 8 <= b.len() {
+        let n = u32_at(b, at + 4)
+        let body = at + 8
+        if b[at] == 'f' && b[at + 1] == 'm' && b[at + 2] == 't' && b[at + 3] == ' ' {
+            if n < 16 || body + 16 > b.len() {
+                fail BadWav { what: "bad fmt chunk" }
+            }
+            let format = u16_at(b, body)
+            let channels = u16_at(b, body + 2)
+            let rate = u32_at(b, body + 4)
+            let bits = u16_at(b, body + 14)
+            if !(format == 1 || format == 0xfffe) || channels != 1 || rate != 16000 || bits != 16 {
+                fail BadWav { what: "need 16 kHz mono 16-bit PCM (got $channels channel(s), $rate Hz, $bits bits)" }
+            }
+            fmt_ok = true
+        } else if b[at] == 'd' && b[at + 1] == 'a' && b[at + 2] == 't' && b[at + 3] == 'a' {
+            if !fmt_ok {
+                fail BadWav { what: "data chunk before fmt chunk" }
+            }
+            let len = std.num.min(n, b.len() - body) / 2
+            let out = Vec.with_capacity<f32>(len)
+            for i in 0..len {
+                let v = u16_at(b, body + 2 * i).to_u16().to_i16()
+                out.push(v.to_f32() / 32768.0f32)
+            }
+            return out
+        }
+        at = body + n + (n & 1)
+    }
+    fail BadWav { what: "no data chunk" }
+}

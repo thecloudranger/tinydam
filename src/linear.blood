@@ -1,0 +1,264 @@
+/// y = x W^T + b with W (n x k) in PyTorch Linear layout, multiplied in f32 the way TinyASR's f32 kernels do:
+/// every output is one fused multiply-add chain over k starting from its bias (kernels.rs `blocked` / `kernel_acc`).
+/// The weights are packed into panels of 16 outputs, k-major inside a panel, so 4 vectors of 4 lanes hold a panel's
+/// 16 sums. `QuantF` weights (int8 rows, one scale each) keep their codes: many rows multiply the widened weights
+/// (q * s), up to 8 rows multiply the codes and scale once at the end (kernels.rs `QuantF::gemm`).
+namespace dam.linear
+
+pub const NR: u64 = 16
+
+pub struct Linear {
+    n: u64
+    k: u64
+    w: Vec<f32>
+    bias: Vec<f32>
+    quantf: bool
+    s: Vec<f32>
+}
+
+/// Panels from W (n x k, row-major).
+priv fn pack(w: [f32], n: u64, k: u64) -> Vec<f32> {
+    let np = (n + NR - 1) / NR
+    let out: Vec<f32> = Vec.filled(np * k * NR, 0.0f32)
+    for j in 0..n {
+        let panel = j / NR
+        let l = j % NR
+        let base = panel * k * NR + l
+        let src = j * k
+        for p in 0..k {
+            out[base + p * NR] = w[src + p]
+        }
+    }
+    out
+}
+
+/// A Linear from f32 weights (n x k) and a bias (n values, or none).
+pub fn Linear.from_rows(w: [f32], n: u64, k: u64, move bias: Vec<f32>) -> Linear {
+    Linear { n, k, w: pack(w, n, k), bias, quantf: false, s: [] }
+}
+
+/// A QuantF Linear: int8 codes (n x k, as f32) with one scale per output row.
+pub fn Linear.from_codes(q: [f32], s: [f32], n: u64, k: u64, move bias: Vec<f32>) -> Linear {
+    let np = (n + NR - 1) / NR
+    let sp: Vec<f32> = Vec.filled(np * NR, 0.0f32)
+    for j in 0..n {
+        sp[j] = s[j]
+    }
+    Linear { n, k, w: pack(q, n, k), bias, quantf: true, s: sp }
+}
+
+/// The 16 starting values of panel jp: the bias (0 past n or without one).
+priv fn panel_init(l: Linear, jp: u64) -> [f32; 16] {
+    let init: [f32; 16] = [0.0f32; 16]
+    if !l.bias.is_empty() {
+        let j0 = jp * NR
+        for c in 0..NR {
+            if j0 + c < l.n {
+                init[c] = l.bias[j0 + c]
+            }
+        }
+    }
+    init
+}
+
+/// Store one 16-wide row of results at out[o..], only the first `cols` when the panel is partial.
+priv fn put(v0: simd<f32, 4>, v1: simd<f32, 4>, v2: simd<f32, 4>, v3: simd<f32, 4>, mut out: [f32], o: u64, cols: u64) {
+    if cols == NR {
+        std.simd.f32x4.store_slice(v0, mut out, o)
+        std.simd.f32x4.store_slice(v1, mut out, o + 4)
+        std.simd.f32x4.store_slice(v2, mut out, o + 8)
+        std.simd.f32x4.store_slice(v3, mut out, o + 12)
+        return
+    }
+    for c in 0..cols {
+        let v = if c < 4 { std.simd.f32x4.lane(v0, c) } else if c < 8 { std.simd.f32x4.lane(v1, c - 4) } else if c < 12 { std.simd.f32x4.lane(v2, c - 8) } else { std.simd.f32x4.lane(v3, c - 12) }
+        out[o + c] = v
+    }
+}
+
+/// Rows r0..r1 of x (k each) times one panel (w[base..], k x 16) into out columns j0..j0 + cols (row stride n).
+priv fn panel_rows(x: [f32], k: u64, w: [f32], base: u64, init: [f32; 16], mut out: [f32], n: u64, j0: u64, cols: u64, r0: u64, r1: u64) {
+    let i0 = std.simd.f32x4.load_slice(init, 0)
+    let i1 = std.simd.f32x4.load_slice(init, 4)
+    let i2 = std.simd.f32x4.load_slice(init, 8)
+    let i3 = std.simd.f32x4.load_slice(init, 12)
+    let r = r0
+    while r + 4 <= r1 {
+        let a0 = i0
+        let a1 = i1
+        let a2 = i2
+        let a3 = i3
+        let b0 = i0
+        let b1 = i1
+        let b2 = i2
+        let b3 = i3
+        let c0 = i0
+        let c1 = i1
+        let c2 = i2
+        let c3 = i3
+        let d0 = i0
+        let d1 = i1
+        let d2 = i2
+        let d3 = i3
+        let ra = r * k
+        let rb = ra + k
+        let rc = rb + k
+        let rd = rc + k
+        for p in 0..k {
+            let o = base + p * NR
+            let w0 = std.simd.f32x4.load_slice(w, o)
+            let w1 = std.simd.f32x4.load_slice(w, o + 4)
+            let w2 = std.simd.f32x4.load_slice(w, o + 8)
+            let w3 = std.simd.f32x4.load_slice(w, o + 12)
+            let xa = std.simd.f32x4.splat(x[ra + p])
+            a0 = std.simd.f32x4.fma(xa, w0, a0)
+            a1 = std.simd.f32x4.fma(xa, w1, a1)
+            a2 = std.simd.f32x4.fma(xa, w2, a2)
+            a3 = std.simd.f32x4.fma(xa, w3, a3)
+            let xb = std.simd.f32x4.splat(x[rb + p])
+            b0 = std.simd.f32x4.fma(xb, w0, b0)
+            b1 = std.simd.f32x4.fma(xb, w1, b1)
+            b2 = std.simd.f32x4.fma(xb, w2, b2)
+            b3 = std.simd.f32x4.fma(xb, w3, b3)
+            let xc = std.simd.f32x4.splat(x[rc + p])
+            c0 = std.simd.f32x4.fma(xc, w0, c0)
+            c1 = std.simd.f32x4.fma(xc, w1, c1)
+            c2 = std.simd.f32x4.fma(xc, w2, c2)
+            c3 = std.simd.f32x4.fma(xc, w3, c3)
+            let xd = std.simd.f32x4.splat(x[rd + p])
+            d0 = std.simd.f32x4.fma(xd, w0, d0)
+            d1 = std.simd.f32x4.fma(xd, w1, d1)
+            d2 = std.simd.f32x4.fma(xd, w2, d2)
+            d3 = std.simd.f32x4.fma(xd, w3, d3)
+        }
+        put(a0, a1, a2, a3, mut out, r * n + j0, cols)
+        put(b0, b1, b2, b3, mut out, (r + 1) * n + j0, cols)
+        put(c0, c1, c2, c3, mut out, (r + 2) * n + j0, cols)
+        put(d0, d1, d2, d3, mut out, (r + 3) * n + j0, cols)
+        r += 4
+    }
+    while r < r1 {
+        let a0 = i0
+        let a1 = i1
+        let a2 = i2
+        let a3 = i3
+        let ra = r * k
+        for p in 0..k {
+            let o = base + p * NR
+            let xa = std.simd.f32x4.splat(x[ra + p])
+            a0 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o), a0)
+            a1 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 4), a1)
+            a2 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 8), a2)
+            a3 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 12), a3)
+        }
+        put(a0, a1, a2, a3, mut out, r * n + j0, cols)
+        r += 1
+    }
+}
+
+/// QuantF with few rows: sums of x * q from 0, then bias + sum * scale (kernels.rs `kernel_q8`).
+priv fn panel_rows_q8(l: Linear, x: [f32], jp: u64, init: [f32; 16], mut out: [f32], r0: u64, r1: u64) {
+    let k = l.k
+    let base = jp * k * NR
+    let j0 = jp * NR
+    let cols = std.num.min(NR, l.n - j0)
+    let w: [f32] = l.w
+    let s0 = std.simd.f32x4.load_slice(l.s, j0)
+    let s1 = std.simd.f32x4.load_slice(l.s, j0 + 4)
+    let s2 = std.simd.f32x4.load_slice(l.s, j0 + 8)
+    let s3 = std.simd.f32x4.load_slice(l.s, j0 + 12)
+    let i0 = std.simd.f32x4.load_slice(init, 0)
+    let i1 = std.simd.f32x4.load_slice(init, 4)
+    let i2 = std.simd.f32x4.load_slice(init, 8)
+    let i3 = std.simd.f32x4.load_slice(init, 12)
+    for r in r0..r1 {
+        let z = std.simd.f32x4.splat(0.0f32)
+        let a0 = z
+        let a1 = z
+        let a2 = z
+        let a3 = z
+        let ra = r * k
+        for p in 0..k {
+            let o = base + p * NR
+            let xa = std.simd.f32x4.splat(x[ra + p])
+            a0 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o), a0)
+            a1 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 4), a1)
+            a2 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 8), a2)
+            a3 = std.simd.f32x4.fma(xa, std.simd.f32x4.load_slice(w, o + 12), a3)
+        }
+        put(std.simd.f32x4.fma(a0, s0, i0), std.simd.f32x4.fma(a1, s1, i1), std.simd.f32x4.fma(a2, s2, i2), std.simd.f32x4.fma(a3, s3, i3), mut out, r * l.n + j0, cols)
+    }
+}
+
+/// Output panels jp0..jp1 of m rows of x into out (m x n).
+pub fn Linear.panels_into(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut out: [f32]) {
+    let k = l.k
+    let scratch: Vec<f32> = if l.quantf && m > 8 { Vec.filled(k * NR, 0.0f32) } else { [] }
+    for jp in jp0..jp1 {
+        let init = panel_init(l, jp)
+        let j0 = jp * NR
+        let cols = std.num.min(NR, l.n - j0)
+        if !l.quantf {
+            panel_rows(x, k, l.w, jp * k * NR, init, mut out, l.n, j0, cols, 0, m)
+        } else if m <= 8 {
+            panel_rows_q8(l, x, jp, init, mut out, 0, m)
+        } else {
+            let base = jp * k * NR
+            for p in 0..k {
+                for c in 0..NR {
+                    scratch[p * NR + c] = l.w[base + p * NR + c] * l.s[j0 + c]
+                }
+            }
+            panel_rows(x, k, scratch, 0, init, mut out, l.n, j0, cols, 0, m)
+        }
+    }
+}
+
+/// m rows of x (k each) -> m rows of n.
+pub fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
+    let np = (l.n + NR - 1) / NR
+    l.panels_into(x, m, 0, np, mut out)
+    out
+}
+
+/// out (m x n) = a (m x k) times b^T where b is n rows of k at column `col0` in rows of `stride` (no bias):
+/// TinyASR's `gemm_attn_qk` on its f32 path.
+pub fn gemm_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64) -> Vec<f32> {
+    let np = (n + NR - 1) / NR
+    let w: Vec<f32> = Vec.filled(np * k * NR, 0.0f32)
+    for j in 0..n {
+        let base = (j / NR) * k * NR + j % NR
+        let src = j * stride + col0
+        for p in 0..k {
+            w[base + p * NR] = b[src + p]
+        }
+    }
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let init: [f32; 16] = [0.0f32; 16]
+    for jp in 0..np {
+        let j0 = jp * NR
+        panel_rows(a, k, w, jp * k * NR, init, mut out, n, j0, std.num.min(NR, n - j0), 0, m)
+    }
+    out
+}
+
+/// out (m x n) = a (m x k) times b where b is k rows holding n values at column `col0` in rows of `stride`:
+/// TinyASR's `gemm_attn_wv` on its f32 path.
+pub fn gemm_nn(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64) -> Vec<f32> {
+    let np = (n + NR - 1) / NR
+    let w: Vec<f32> = Vec.filled(np * k * NR, 0.0f32)
+    for p in 0..k {
+        let src = p * stride + col0
+        for j in 0..n {
+            w[(j / NR) * k * NR + p * NR + j % NR] = b[src + j]
+        }
+    }
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let init: [f32; 16] = [0.0f32; 16]
+    for jp in 0..np {
+        let j0 = jp * NR
+        panel_rows(a, k, w, jp * k * NR, init, mut out, n, j0, std.num.min(NR, n - j0), 0, m)
+    }
+    out
+}

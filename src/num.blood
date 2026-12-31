@@ -1,0 +1,217 @@
+/// Scalar math with the exact arithmetic of TinyASR on 64-bit ARM (its f32 path), so the two give the same bits.
+/// Ports of kernels.rs `exp`, `ln`, `sigmoid`, `tanh`, and of the NEON loops of `swoosh_affine4`,
+/// `softmax_inplace` and `sum_diff_sq` lane by lane (4 vectors of 4 lanes over each 16 values; the rest scalar).
+namespace dam.num
+
+/// The C maths library, for the few results that must match it bit for bit (TinyASR calls it through Rust's
+/// f32 / f64 methods; on macOS a Rust `sin` and `cos` of one f64 become one `__sincos_stret` call).
+pub extern service Libm {
+    fn logf(x: f32) -> f32 = "logf"
+    fn atanf(x: f32) -> f32 = "atanf"
+    fn cosf(x: f32) -> f32 = "cosf"
+    fn sinf(x: f32) -> f32 = "sinf"
+    fn log(x: f64) -> f64 = "log"
+    fn cos(x: f64) -> f64 = "cos"
+    fn pow(x: f64, y: f64) -> f64 = "pow"
+    fn sincos(x: f64) -> SinCos64 = "__sincos_stret"
+}
+
+@repr(C) @derive(Copy)
+pub struct SinCos64 {
+    s: f64
+    c: f64
+}
+
+pub const LOG2_E: f32 = std.f32.from_bits(0x3fb8_aa3b)
+pub const LN_2: f32 = std.f32.from_bits(0x3f31_7218)
+pub const PI: f32 = std.f32.from_bits(0x4049_0fdb)
+
+/// 2^i for an integral i in -126..=126.
+priv fn pow2(i: f32) -> f32 {
+    let e: i32 = i.to_i32() + 127
+    std.f32.from_bits(e.to_u32() << 23)
+}
+
+/// Port of kernels.rs `exp` (degree-5 polynomial, plain multiplies and adds).
+pub fn exp(x: f32) -> f32 {
+    let t0 = x * LOG2_E
+    let t = if t0 < -126.0f32 { -126.0f32 } else if t0 > 126.0f32 { 126.0f32 } else { t0 }
+    let i = std.f32.floor(t)
+    let f = t - i
+    let p = 1.0f32 + f * (0.693_147_2f32 + f * (0.240_226_5f32 + f * (0.055_504_11f32 + f * (0.009_618_129f32 + f * 0.001_333_355f32))))
+    let b = (i + 127.0f32 + 8_388_608.0f32).to_bits() - 0x4b00_0000
+    std.f32.from_bits(b << 23) * p
+}
+
+/// Port of kernels.rs `ln` (x > 0, normal).
+pub fn ln(x: f32) -> f32 {
+    let b = x.to_bits()
+    let e: i32 = b.wrapping_sub(0x3f35_04f3).to_i32() >> 23
+    let m = std.f32.from_bits(b.wrapping_sub(e.to_u32() << 23))
+    let s = (m - 1.0f32) / (m + 1.0f32)
+    let z = s * s
+    let p = 2.0f32 + z * (0.666_666_7f32 + z * (0.4f32 + z * (0.285_714_3f32 + z * (0.222_222_2f32 + z * 0.181_818_2f32))))
+    e.to_f32() * LN_2 + s * p
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + exp(-x))
+}
+
+pub fn tanh(x: f32) -> f32 {
+    1.0f32 - 2.0f32 / (exp(2.0f32 * x) + 1.0f32)
+}
+
+pub fn max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The NEON exponential of `t` (already scaled by log2 e and floored at -126): fused polynomial.
+priv fn neon_exp2(t: f32) -> f32 {
+    let i = std.f32.floor(t)
+    let fr = t - i
+    let p = 0.001_333_355f32
+    p = std.f32.fma(p, fr, 0.009_618_129f32)
+    p = std.f32.fma(p, fr, 0.055_504_11f32)
+    p = std.f32.fma(p, fr, 0.240_226_5f32)
+    p = std.f32.fma(p, fr, 0.693_147_2f32)
+    p = std.f32.fma(p, fr, 1.0f32)
+    pow2(i) * p
+}
+
+/// One value of NEON `swoosh_affine4`: a * softplus(b v - shift) - 0.08 v - c.
+priv fn swoosh_neon(v: f32, a: f32, b: f32, shift: f32, c: f32) -> f32 {
+    let y = std.f32.fma(v, b, -shift)
+    let ay = if y < 0.0f32 { -y } else { y }
+    let t = max(ay * -LOG2_E, -126.0f32)
+    let e = neon_exp2(t)
+    let q = -0.006_452_612_6f32
+    q = std.f32.fma(q, e, 0.036_084_52f32)
+    q = std.f32.fma(q, e, -0.095_322_49f32)
+    q = std.f32.fma(q, e, 0.167_647_85f32)
+    q = std.f32.fma(q, e, -0.240_730_76f32)
+    q = std.f32.fma(q, e, 0.331_798_26f32)
+    q = std.f32.fma(q, e, -0.499_874_06f32)
+    q = std.f32.fma(q, e, 0.999_996_4f32)
+    let sp = std.f32.fma(e, q, max(y, 0.0f32))
+    std.f32.fma(-0.08f32, v, std.f32.fma(a, sp, -c))
+}
+
+/// The scalar tail of `swoosh_affine4` (and model.rs `swoosh` past the NEON part).
+priv fn swoosh_scalar(v: f32, a: f32, b: f32, shift: f32, c: f32) -> f32 {
+    let y = b * v - shift
+    let ay = if y < 0.0f32 { -y } else { y }
+    let sp = max(y, 0.0f32) + ln(1.0f32 + exp(-ay))
+    a * sp - 0.08f32 * v - c
+}
+
+/// Port of model.rs `swoosh` on aarch64: softplus(v - shift) - 0.08 v - c over x[from..to], in place. The NEON
+/// part covers whole runs of 16 values from `from`.
+pub fn swoosh(mut x: [f32], from: u64, to: u64, shift: f32, c: f32) {
+    let n16 = from + (to - from) / 16 * 16
+    for i in from..n16 {
+        x[i] = swoosh_neon(x[i], 1.0f32, 1.0f32, shift, c)
+    }
+    for i in n16..to {
+        x[i] = swoosh_scalar(x[i], 1.0f32, 1.0f32, shift, c)
+    }
+}
+
+/// SwooshL over x[from..to].
+pub fn swoosh_l(mut x: [f32], from: u64, to: u64) {
+    swoosh(mut x, from, to, 4.0f32, 0.035f32)
+}
+
+/// SwooshR over x[from..to].
+pub fn swoosh_r(mut x: [f32], from: u64, to: u64) {
+    swoosh(mut x, from, to, 1.0f32, 0.313_261_7f32)
+}
+
+/// Sum of 16 NEON lane sums the way `vaddvq_f32(s0 + s1 + (s2 + s3))` adds them.
+priv fn lanes_sum(s: [f32]) -> f32 {
+    let l0 = (s[0] + s[4]) + (s[8] + s[12])
+    let l1 = (s[1] + s[5]) + (s[9] + s[13])
+    let l2 = (s[2] + s[6]) + (s[10] + s[14])
+    let l3 = (s[3] + s[7]) + (s[11] + s[15])
+    (l0 + l1) + (l2 + l3)
+}
+
+/// Port of kernels.rs `softmax_inplace` (aarch64) over x[from..to].
+pub fn softmax(mut x: [f32], from: u64, to: u64) {
+    if to <= from {
+        return
+    }
+    let n16 = from + (to - from) / 16 * 16
+    let m = std.f32.MIN
+    for i in from..to {
+        if x[i] > m {
+            m = x[i]
+        }
+    }
+    let s: [f32; 16] = [0.0f32; 16]
+    let i = from
+    while i < n16 {
+        for l in 0..16 {
+            let t = max((x[i + l] - m) * LOG2_E, -126.0f32)
+            let e = neon_exp2(t)
+            x[i + l] = e
+            s[l] = s[l] + e
+        }
+        i += 16
+    }
+    let sum = lanes_sum(s)
+    for j in n16..to {
+        let e = exp(x[j] - m)
+        x[j] = e
+        sum = sum + e
+    }
+    let inv = 1.0f32 / sum
+    for j in from..to {
+        x[j] = x[j] * inv
+    }
+}
+
+/// Port of kernels.rs `sum_diff_sq` (aarch64): sum of (x[from + i] - b[i])^2, i < n.
+pub fn sum_diff_sq(x: [f32], from: u64, b: [f32], n: u64) -> f32 {
+    let n16 = n / 16 * 16
+    let s: [f32; 16] = [0.0f32; 16]
+    let i: u64 = 0
+    while i < n16 {
+        for l in 0..16 {
+            let d = x[from + i + l] - b[i + l]
+            s[l] = std.f32.fma(d, d, s[l])
+        }
+        i += 16
+    }
+    let sum = lanes_sum(s)
+    for j in n16..n {
+        let d = x[from + j] - b[j]
+        sum = sum + d * d
+    }
+    sum
+}
+
+/// Port of model.rs `softmax` (a small vector: the downsampling weights).
+pub fn softmax_vec(b: [f32]) -> Vec<f32> {
+    let m = std.f32.MIN
+    for v in b {
+        m = max(m, v)
+    }
+    let e: Vec<f32> = []
+    let s = 0.0f32
+    for v in b {
+        let x = exp(v - m)
+        e.push(x)
+        s = s + x
+    }
+    let out: Vec<f32> = []
+    for x in e {
+        out.push(x / s)
+    }
+    out
+}
+
+test "exp and ln agree with libm closely" {
+    assert std.f32.abs(exp(1.0f32) - 2.718_281_7f32) < 0.000_01f32
+    assert std.f32.abs(ln(2.0f32) - LN_2) < 0.000_001f32
+}

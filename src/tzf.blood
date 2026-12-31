@@ -1,0 +1,294 @@
+/// Reader for TinyASR's `.tzf` model files (TZF3..TZF7): integer settings, text settings, tensors (f32, or int8 /
+/// int4 codes with one f16 or f32 scale per group of a row) and the sentencepiece pieces.
+/// Follows model.rs `Tensors::parse_cursor` / `Tensors::take` / `Ints`.
+namespace dam.tzf
+
+pub struct BadModel {
+    what: str
+}
+
+/// Where a tensor's data is in the file.
+pub struct Tensor {
+    dims: Vec<u64>
+    int: bool
+    bits: u8
+    group: u64
+    row: u64
+    off: u64
+    scale_off: u64
+    half: bool
+}
+
+pub struct Tzf {
+    data: Vec<u8>
+    cfg: Map<str, i64>
+    text: Map<str, str>
+    tensors: Map<str, Tensor>
+    pieces: Vec<str>
+}
+
+priv fn bad(move what: str) -> BadModel {
+    BadModel { what }
+}
+
+priv fn need(b: [u8], at: u64, n: u64) fails { BadModel } {
+    if at + n > b.len() {
+        fail bad("model file: truncated")
+    }
+}
+
+priv fn rd_u8(b: [u8], mut at: u64) -> u64 fails { BadModel } {
+    need(b, at, 1)?
+    let v = b[at].to_u64()
+    at += 1
+    v
+}
+
+priv fn rd_u16(b: [u8], mut at: u64) -> u64 fails { BadModel } {
+    need(b, at, 2)?
+    let v = b[at].to_u64() | (b[at + 1].to_u64() << 8)
+    at += 2
+    v
+}
+
+pub fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn rd_u32(b: [u8], mut at: u64) -> u64 fails { BadModel } {
+    need(b, at, 4)?
+    let v = u32_at(b, at).to_u64()
+    at += 4
+    v
+}
+
+priv fn rd_str(b: [u8], mut at: u64) -> str fails { BadModel } {
+    let n = rd_u16(b, mut at)?
+    need(b, at, n)?
+    let s = std.text.from_utf8_slice(b[at..at + n]) catch {
+        std.Malformed { .. } => fail bad("model file: bad utf-8"),
+    }
+    at += n
+    s
+}
+
+priv fn align4(at: u64) -> u64 {
+    (at + 3) / 4 * 4
+}
+
+/// Port of model.rs `f16`.
+pub fn f16_to_f32(h: u32) -> f32 {
+    let s = h >> 15
+    let e = (h >> 10) & 0x1f
+    let m = h & 0x3ff
+    let bits = if e == 0 {
+        if m == 0 {
+            s << 31
+        } else {
+            let ee: u32 = 127 - 15 + 1
+            let mm = m
+            while mm & 0x400 == 0 {
+                mm = mm << 1
+                ee -= 1
+            }
+            (s << 31) | (ee << 23) | ((mm & 0x3ff) << 13)
+        }
+    } else if e == 31 {
+        (s << 31) | (0xff << 23) | (m << 13)
+    } else {
+        (s << 31) | ((e + 127 - 15) << 23) | (m << 13)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Parse a whole `.tzf` file.
+pub fn parse(move data: Vec<u8>) -> Tzf fails { BadModel } {
+    let b: [u8] = data
+    need(b, 0, 4)?
+    if !(b[0] == 'T' && b[1] == 'Z' && b[2] == 'F' && b[3] >= '3' && b[3] <= '7') {
+        fail bad("not a tinyasr model file (TZF3..TZF7)")
+    }
+    let at: u64 = 4
+    let cfg: Map<str, i64> = Map.new()
+    let nc = rd_u32(b, mut at)?
+    for _ in 0..nc {
+        let k = rd_str(b, mut at)?
+        let v = rd_u32(b, mut at)?.to_u32().to_i32().to_i64()
+        cfg.insert(k, v)
+    }
+    let text: Map<str, str> = Map.new()
+    let nt = rd_u32(b, mut at)?
+    for _ in 0..nt {
+        let k = rd_str(b, mut at)?
+        let v = rd_str(b, mut at)?
+        text.insert(k, v)
+    }
+    let tensors: Map<str, Tensor> = Map.new()
+    let nn = rd_u32(b, mut at)?
+    for _ in 0..nn {
+        let k = rd_str(b, mut at)?
+        let int = rd_u8(b, mut at)? == 1
+        let nd = rd_u8(b, mut at)?
+        let dims: Vec<u64> = []
+        let n: u64 = 1
+        for _ in 0..nd {
+            let d = rd_u32(b, mut at)?
+            dims.push(d)
+            n = n * d
+        }
+        if !int {
+            at = align4(at)
+            need(b, at, n * 4)?
+            tensors.insert(k, Tensor { dims, int: false, bits: 32, group: 1, row: 0, off: at, scale_off: 0, half: false })
+            at += n * 4
+            continue
+        }
+        let bits = rd_u8(b, mut at)?
+        let group = rd_u32(b, mut at)?
+        let st = rd_u8(b, mut at)?
+        if dims.is_empty() || n == 0 || group == 0 {
+            fail bad("model file: corrupted tensor header")
+        }
+        at = align4(at)
+        let rows = dims[0]
+        let row = ((n / rows) + group - 1) / group * group
+        let total = rows * row
+        let raw_len = if bits == 8 { total } else if bits == 4 { (total + 1) / 2 } else { fail bad("model file: unsupported integer width") }
+        need(b, at, raw_len)?
+        let off = at
+        at += raw_len
+        at = align4(at)
+        let scale_len = (total / group) * (if st == 1 { 2 } else { 4 })
+        need(b, at, scale_len)?
+        let scale_off = at
+        at += scale_len
+        tensors.insert(k, Tensor { dims, int: true, bits: bits.to_u8(), group, row, off, scale_off, half: st == 1 })
+    }
+    let np = rd_u32(b, mut at)?
+    let pieces: Vec<str> = []
+    for _ in 0..np {
+        pieces.push(rd_str(b, mut at)?)
+    }
+    Tzf { data, cfg, text, tensors, pieces }
+}
+
+/// An integer setting in lo..=hi.
+pub fn Tzf.setting(z: Tzf, k: str, lo: i64, hi: i64) -> u64 fails { BadModel } {
+    let .Some(v) = z.cfg.get_view(k) else {
+        fail bad("model file: setting $k is missing")
+    }
+    if v < lo || v > hi {
+        fail bad("model file: setting $k is out of range")
+    }
+    v.to_u64()
+}
+
+pub fn Tzf.has(z: Tzf, k: str) -> bool {
+    z.tensors.contains(k)
+}
+
+/// Dimensions of tensor `k`.
+pub fn Tzf.dims(z: Tzf, k: str) -> Vec<u64> fails { BadModel } {
+    let .Some(t) = z.tensors.get_view(k) else {
+        fail bad("model file: tensor $k is missing")
+    }
+    t.dims.clone()
+}
+
+/// rows and values per row (the first dimension, the product of the rest).
+priv fn shape(t: Tensor) -> (u64, u64) {
+    let k: u64 = 1
+    for i in 1..t.dims.len() {
+        k = k * t.dims[i]
+    }
+    if t.dims.is_empty() { (1, 1) } else { (t.dims[0], k) }
+}
+
+/// Integer code number `i` (in the padded rows): int8, or int4 in -8..=7.
+priv fn code_at(b: [u8], t: Tensor, i: u64) -> i32 {
+    if t.bits == 8 {
+        b[t.off + i].to_i8().to_i32()
+    } else {
+        let x = b[t.off + i / 2]
+        let nib = if i % 2 == 0 { x & 15 } else { x >> 4 }
+        nib.to_i32() - 8
+    }
+}
+
+/// Scale number `g`.
+priv fn scale_at(b: [u8], t: Tensor, g: u64) -> f32 {
+    if t.half {
+        let at = t.scale_off + g * 2
+        f16_to_f32(b[at].to_u32() | (b[at + 1].to_u32() << 8))
+    } else {
+        std.f32.from_bits(u32_at(b, t.scale_off + g * 4))
+    }
+}
+
+/// Tensor `k` as f32 values (rows x k, row padding dropped): integer codes times their scales.
+/// Port of model.rs `Data::f32`.
+pub fn Tzf.values(z: Tzf, k: str) -> Vec<f32> fails { BadModel } {
+    let .Some(t) = z.tensors.get_view(k) else {
+        fail bad("model file: tensor $k is missing")
+    }
+    let b: [u8] = z.data
+    let (n, kk) = shape(t)
+    let out = Vec.with_capacity<f32>(n * kk)
+    if !t.int {
+        for i in 0..n * kk {
+            out.push(std.f32.from_bits(u32_at(b, t.off + i * 4)))
+        }
+        return out
+    }
+    for r in 0..n {
+        for c in 0..kk {
+            let i = r * t.row + c
+            out.push(code_at(b, t, i).to_f32() * scale_at(b, t, i / t.group))
+        }
+    }
+    out
+}
+
+/// Tensor `k` as exactly `n` values.
+pub fn Tzf.vec(z: Tzf, k: str, n: u64) -> Vec<f32> fails { BadModel } {
+    let v = z.values(k)?
+    if v.len() != n {
+        fail bad("model file: tensor $k has an unexpected shape")
+    }
+    v
+}
+
+pub fn Tzf.scalar(z: Tzf, k: str) -> f32 fails { BadModel } {
+    z.vec(k, 1)?[0]
+}
+
+/// Whether tensor `k` is int8 with one scale per row of `kk` values (model.rs `Ints::per_row`).
+pub fn Tzf.per_row(z: Tzf, k: str, kk: u64) -> bool {
+    let .Some(t) = z.tensors.get_view(k) else {
+        return false
+    }
+    t.int && t.bits == 8 && t.row == kk && t.group == kk
+}
+
+/// Codes of an int8 per-row tensor as f32 (rows x kk), and one scale per row.
+pub fn Tzf.row_codes(z: Tzf, k: str) -> (Vec<f32>, Vec<f32>) fails { BadModel } {
+    let .Some(t) = z.tensors.get_view(k) else {
+        fail bad("model file: tensor $k is missing")
+    }
+    let b: [u8] = z.data
+    let (n, kk) = shape(t)
+    let q = Vec.with_capacity<f32>(n * kk)
+    let s = Vec.with_capacity<f32>(n)
+    for r in 0..n {
+        for c in 0..kk {
+            q.push(code_at(b, t, r * t.row + c).to_f32())
+        }
+        s.push(scale_at(b, t, r * t.row / t.group))
+    }
+    (q, s)
+}
+
+/// A text setting.
+pub fn Tzf.text_of(z: Tzf, k: str) -> Option<str> {
+    z.text.get_cloned(k)
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "tinydam"
+    version: "0.1.0"
+    entry: "dam.main"
+    ffi: Ffi { symbols: ["logf", "atanf", "cosf", "sinf", "log", "cos", "pow", "__sincos_stret"] }
+}
