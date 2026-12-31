@@ -76,10 +76,14 @@ int32_t dam_mtl_kernel(const uint8_t *name, size_t n) {
     }
 }
 
+// Every buffer has this much zeroed slack after its end, so a kernel may read a little past it: gemm_mmd reads up
+// to 7 rows of at most 2432 floats past a matrix.
+#define SLACK (128u << 10)
+
 // A shared (CPU-visible) buffer of `bytes` bytes, zeroed.
 uint64_t dam_mtl_buffer(uint64_t bytes) {
     @autoreleasepool {
-        id<MTLBuffer> b = [dev newBufferWithLength:(bytes ? bytes : 16) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [dev newBufferWithLength:bytes + SLACK options:MTLResourceStorageModeShared];
         if (!b) return 0;
         return (uint64_t)(uintptr_t)CFBridgingRetain(b);
     }
@@ -88,9 +92,9 @@ uint64_t dam_mtl_buffer(uint64_t bytes) {
 // A buffer holding a copy of `n` floats.
 uint64_t dam_mtl_upload(const float *p, size_t n) {
     @autoreleasepool {
-        id<MTLBuffer> b = n ? [dev newBufferWithBytes:p length:n * 4 options:MTLResourceStorageModeShared]
-                            : [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [dev newBufferWithLength:n * 4 + SLACK options:MTLResourceStorageModeShared];
         if (!b) return 0;
+        if (n) memcpy(b.contents, p, n * 4);
         return (uint64_t)(uintptr_t)CFBridgingRetain(b);
     }
 }

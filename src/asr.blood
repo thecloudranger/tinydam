@@ -163,7 +163,7 @@ priv fn batch_features(audio: [f32], a: u64, b: u64, len: u64, t: u64, fe: dam.g
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
 /// GPU together; while it encodes one batch the CPU decodes the previous one (a piece per thread) and computes the
 /// next one's features.
-pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, direct: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if m.gpu.is_empty() {
         return ""
     }
@@ -171,6 +171,7 @@ pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: 
     let dc = m.decoder
     let r = dam.gencoder.Run.new(dam.gencoder.kernels())
     r.mma = mma
+    r.direct = direct
     let n = piece_count(audio.len())
     let full = audio.len() / PIECE
     let jd = e.joiner_dim()

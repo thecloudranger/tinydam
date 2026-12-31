@@ -26,6 +26,7 @@ pub struct Ks {
     im2col: i32
     zero_span: i32
     gemm_mma: i32
+    gemm_mmd: i32
 }
 
 /// A Linear: weights n x k (row-major), bias (or none). `q8`: also int8 codes and row scales, for few rows.
@@ -116,6 +117,8 @@ pub struct Run {
     pe: Vec<dam.gpu.Buf>
     /// use the simdgroup-matrix GEMM where it applies
     mma: bool
+    /// gemm_mmd rather than gemm_mma
+    direct: bool
 }
 
 // ------------------------------------------------------------------------------------------- loading
@@ -145,11 +148,12 @@ pub fn kernels() -> Ks needs { dam.gpu.Metal } {
         im2col: kn("im2col"),
         zero_span: kn("zero_span"),
         gemm_mma: kn("gemm_mma"),
+        gemm_mmd: kn("gemm_mmd"),
     }
 }
 
 pub fn Ks.all_found(k: Ks) -> bool {
-    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma]
+    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma, k.gemm_mmd]
     for x in v {
         if x < 0 {
             return false
@@ -159,7 +163,7 @@ pub fn Ks.all_found(k: Ks) -> bool {
 }
 
 pub fn Run.new(ks: Ks) -> Run {
-    Run { ks, bufs: [], busy: [], pe_t: [], pe: [], mma: true }
+    Run { ks, bufs: [], busy: [], pe_t: [], pe: [], mma: true, direct: true }
 }
 
 /// Every buffer of the run back to the system.
@@ -422,7 +426,7 @@ priv fn gm(m: u64, n: u64, k: u64) -> Gm {
 
 priv fn gemm(r: Run, nn: bool, a: dam.gpu.Buf, b: dam.gpu.Buf, bias: dam.gpu.Buf, scale: dam.gpu.Buf, c: dam.gpu.Buf, res: dam.gpu.Buf, g: Gm) needs { dam.gpu.Metal } {
     let mma = !nn && g.k % 8 == 0 && r.mma
-    let k = if nn { r.ks.gemm_nn } else if mma { r.ks.gemm_mma } else { r.ks.gemm_nt }
+    let k = if nn { r.ks.gemm_nn } else if mma { (if r.direct { r.ks.gemm_mmd } else { r.ks.gemm_mma }) } else { r.ks.gemm_nt }
     let p: Vec<u32> = [u(g.m), u(g.n), u(g.k), u(g.lda), u(g.ldb), u(g.ldc), u(g.aoff), u(g.boff), u(g.coff), u(g.zh), u(g.a_zb), u(g.a_zh), u(g.b_zb), u(g.b_zh), u(g.c_zb), u(g.c_zh), u(g.flags), u(g.rpp), u(g.blk), u(g.roff), u(g.r_zb)]
     let tx: u64 = if mma { 128 } else { 16 }
     let ty: u64 = if mma { 1 } else { 16 }

@@ -585,3 +585,67 @@ kernel void gemm_mma(device const float *A [[buffer(0)]], device const float *B 
         }
     }
 }
+
+// gemm_mma without threadgroup tiles: fragments load straight from device memory. An 8-row block that starts past
+// M (or N) reads rows from 0 instead; one that ends past it reads up to 7 rows past the end (every buffer has
+// slack after its end). Those results are never stored.
+kernel void gemm_mmd(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],
+                     device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],
+                     device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]],
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float St[4][64];
+    uint z = tg.z;
+    uint zb = z / p.zh, zi = z % p.zh;
+    device const float *a = A + p.aoff + zb * p.a_zb + zi * p.a_zh;
+    device const float *b = B + p.boff + zb * p.b_zb + zi * p.b_zh;
+    uint m0 = tg.y * 64, n0 = tg.x * 64;
+    bool q8 = (p.flags & G_Q8) != 0;
+    uint sm = m0 + (sg / 2) * 32, sn = n0 + (sg % 2) * 32;
+    threadgroup float *st = St[sg];
+    simdgroup_float8x8 acc[4][4];
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) {
+        for (uint q = lane; q < 64; q += 32) {
+            uint n = sn + j * 8 + q % 8;
+            st[q] = (!q8 && (p.flags & G_BIAS) && n < p.N) ? bias[n] : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 init;
+        simdgroup_load(init, st, 8);
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) acc[i][j] = init;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device const float *ar[4];
+    device const float *br[4];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) {
+        uint m = sm + i * 8, n = sn + i * 8;
+        ar[i] = a + (ulong)(m < p.M ? m : 0) * p.lda;
+        br[i] = b + (ulong)(n < p.N ? n : 0) * p.ldb;
+    }
+    for (uint k = 0; k < p.K; k += 8) {
+        simdgroup_float8x8 x[4], y[4];
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) simdgroup_load(x[i], ar[i] + k, p.lda);
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_load(y[j], br[j] + k, p.ldb, ulong2(0, 0), true);
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++)
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], x[i], y[j], acc[i][j]);
+    }
+    device float *c = C + p.coff + zb * p.c_zb + zi * p.c_zh;
+    device const float *rr = R + p.roff + zb * p.r_zb + zi * p.c_zh;
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) {
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) {
+            simdgroup_store(acc[i][j], st, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint q = lane; q < 64; q += 32) {
+                uint m = sm + i * 8 + q / 8, n = sn + j * 8 + q % 8;
+                if (m < p.M && n < p.N) {
+                    float v = st[q];
+                    if (q8) v = fma(v, scale[n], (p.flags & G_BIAS) ? bias[n] : 0.0f);
+                    if (p.flags & (G_SWL | G_SWR)) v = swoosh_at(v, (m % p.rpp) * p.N + n, p.rpp * p.N, p.blk, (p.flags & G_SWL) != 0);
+                    if (p.flags & G_RESID) v = rr[m * p.ldc + n] + v;
+                    c[m * p.ldc + n] = v;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
