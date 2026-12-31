@@ -1,0 +1,449 @@
+/// The CAM++ speaker-embedding network (3D-Speaker's `speech_campplus_sv_zh_en_16k-common_advanced`, ONNX export),
+/// written from the graph's description in research/diar/SPEC-campp.md section 2 and the CAM++ paper
+/// (arXiv:2303.00332). In: T frames of 80 mean-normalised log-mel values. Out: a 192-value embedding (raw, not
+/// L2-normalised).
+///
+/// Every layer is a GEMM on dam.linear (f32, fused multiply-adds) with time as the row dimension:
+/// - FCM front end: a 2D residual CNN, 32 channels, over (frequency, time); tensors are [F][T][C]. The 3x3 convs
+///   are im2col over (kh, kw, channel) with the weights reordered to match at load.
+/// - TDNN: conv1d 320 -> 128, kernel 5, stride 2. Tensors from here on are [T][C].
+/// - Three dense blocks (12, 24, 16 layers) of CAM layers: BN + ReLU, 1x1 conv to 128 + ReLU, a k = 3 dilated conv
+///   to 32 masked by sigmoid(W2 relu(W1 (global mean + 100-frame segment mean) + b1) + b2), appended to the block.
+/// - Transitions (BN + ReLU + 1x1 conv), mean + unbiased std pooling, a 1x1 conv to 192 and a BN with no affine part.
+///
+/// The model is loaded by tensor name (dam.onnx does not walk the graph); every tensor's element count is checked.
+namespace dam.speakers.campp
+
+pub const DIM: u64 = 192
+/// Frames per CAM segment after the stride-2 TDNN (2 s of audio).
+const SEG: u64 = 100
+/// BatchNorm epsilon (the f32 value of 1e-5).
+const EPS: f64 = 0.000_009_999_999_747
+
+/// A conv as a GEMM: `lin` maps K = taps x cin inputs to cout outputs.
+priv struct Conv {
+    lin: dam.linear.Linear
+    cin: u64
+    cout: u64
+}
+
+/// Inference BatchNorm folded to y = x * s + b (one per channel).
+priv struct Bn {
+    s: Vec<f32>
+    b: Vec<f32>
+}
+
+priv struct CamLayer {
+    bn: Bn
+    lin1: dam.linear.Linear
+    local: Conv
+    m1: dam.linear.Linear
+    m2: dam.linear.Linear
+    dil: u64
+}
+
+priv struct Transit {
+    bn: Bn
+    lin: dam.linear.Linear
+}
+
+pub struct Campp {
+    conv1: Conv
+    l10a: Conv
+    l10b: Conv
+    l10s: Conv
+    l11a: Conv
+    l11b: Conv
+    l20a: Conv
+    l20b: Conv
+    l20s: Conv
+    l21a: Conv
+    l21b: Conv
+    conv2: Conv
+    tdnn: Conv
+    blocks: Vec<Vec<CamLayer>>
+    transits: Vec<Transit>
+    dense: dam.linear.Linear
+    dmean: Vec<f32>
+    dscale: Vec<f32>
+    nparams: u64
+}
+
+/// Layers per dense block, the channels each block starts with, and its dilation.
+const BLOCK_LAYERS: [u64; 3] = [12, 24, 16]
+const BLOCK_IN: [u64; 3] = [128, 256, 512]
+const BLOCK_DIL: [u64; 3] = [1, 2, 2]
+const GROWTH: u64 = 32
+const BOTTLENECK: u64 = 128
+
+priv fn bad(move what: str) -> dam.onnx.BadOnnx {
+    dam.onnx.BadOnnx { what }
+}
+
+/// Loading: tensors by name with their element counts checked; `n` adds up the parameters used.
+priv struct Loader {
+    ts: Map<str, Vec<f32>>
+    n: u64
+}
+
+priv fn Loader.take(mut ld: Loader, name: str, count: u64) -> Vec<f32> fails { dam.onnx.BadOnnx } {
+    let .Some(v) = ld.ts.remove(name) else {
+        fail bad("CAM++ model: no tensor $name")
+    }
+    if v.len() != count {
+        fail bad("CAM++ model: $name has ${v.len()} values, expected $count")
+    }
+    ld.n += count
+    v
+}
+
+/// A conv from ONNX weights [cout, cin, taps...] (taps = kh * kw or k, flattened), reordered to K index
+/// tap * cin + ci so im2col copies whole runs of channels.
+priv fn conv_from(w: [f32], move bias: Vec<f32>, cout: u64, cin: u64, taps: u64) -> Conv {
+    let k = taps * cin
+    let r: Vec<f32> = Vec.filled(cout * k, 0.0f32)
+    for co in 0..cout {
+        for ci in 0..cin {
+            for p in 0..taps {
+                r[co * k + p * cin + ci] = w[(co * cin + ci) * taps + p]
+            }
+        }
+    }
+    Conv { lin: dam.linear.Linear.from_rows(r, cout, k, bias), cin, cout }
+}
+
+priv fn conv_id(mut ld: Loader, id: u64, cout: u64, cin: u64, taps: u64) -> Conv fails { dam.onnx.BadOnnx } {
+    let w = ld.take("onnx::Conv_$id", cout * cin * taps)?
+    let b = ld.take("onnx::Conv_${id + 1}", cout)?
+    conv_from(w, b, cout, cin, taps)
+}
+
+/// A 1x1 conv (cout x cin), with the bias tensor `bias` or none.
+priv fn lin_of(mut ld: Loader, w: str, bias: str, cout: u64, cin: u64) -> dam.linear.Linear fails { dam.onnx.BadOnnx } {
+    let wv = ld.take(w, cout * cin)?
+    let bv: Vec<f32> = if bias.is_empty() { [] } else { ld.take(bias, cout)? }
+    dam.linear.Linear.from_rows(wv, cout, cin, bv)
+}
+
+priv fn bn_of(mut ld: Loader, p: str, c: u64) -> Bn fails { dam.onnx.BadOnnx } {
+    let w = ld.take("$p.weight", c)?
+    let b = ld.take("$p.bias", c)?
+    let m = ld.take("$p.running_mean", c)?
+    let v = ld.take("$p.running_var", c)?
+    let s: Vec<f32> = []
+    let sh: Vec<f32> = []
+    for i in 0..c {
+        let k = w[i].to_f64() / std.f64.sqrt(v[i].to_f64() + EPS)
+        s.push(k.to_f32())
+        sh.push((b[i].to_f64() - m[i].to_f64() * k).to_f32())
+    }
+    Bn { s, b: sh }
+}
+
+/// The network from the bytes of the ONNX file.
+pub fn load(b: [u8]) -> Campp fails { dam.onnx.BadOnnx } {
+    let ld = Loader { ts: dam.onnx.tensors(b)?, n: 0 }
+    let conv1 = conv_id(mut ld, 4372, 32, 1, 9)?
+    let l10a = conv_id(mut ld, 4375, 32, 32, 9)?
+    let l10b = conv_id(mut ld, 4378, 32, 32, 9)?
+    let l10s = conv_id(mut ld, 4381, 32, 32, 1)?
+    let l11a = conv_id(mut ld, 4384, 32, 32, 9)?
+    let l11b = conv_id(mut ld, 4387, 32, 32, 9)?
+    let l20a = conv_id(mut ld, 4390, 32, 32, 9)?
+    let l20b = conv_id(mut ld, 4393, 32, 32, 9)?
+    let l20s = conv_id(mut ld, 4396, 32, 32, 1)?
+    let l21a = conv_id(mut ld, 4399, 32, 32, 9)?
+    let l21b = conv_id(mut ld, 4402, 32, 32, 9)?
+    let conv2 = conv_id(mut ld, 4405, 32, 32, 9)?
+    let tdnn = conv_id(mut ld, 4408, 128, 320, 5)?
+    let blocks: Vec<Vec<CamLayer>> = []
+    let transits: Vec<Transit> = []
+    let g: u64 = 0
+    for bi in 0..3 {
+        let layers: Vec<CamLayer> = []
+        for l in 0..BLOCK_LAYERS[bi] {
+            let cin = BLOCK_IN[bi] + GROWTH * l
+            let p = "xvector.block${bi + 1}.tdnnd${l + 1}"
+            let bn = bn_of(mut ld, "$p.nonlinear1.batchnorm", cin)?
+            let id = 4411 + 3 * g
+            let lin1 = lin_of(mut ld, "onnx::Conv_$id", "onnx::Conv_${id + 1}", BOTTLENECK, cin)?
+            let lw = ld.take("$p.cam_layer.linear_local.weight", GROWTH * BOTTLENECK * 3)?
+            let local = conv_from(lw, [], GROWTH, BOTTLENECK, 3)
+            let m1 = lin_of(mut ld, "$p.cam_layer.linear1.weight", "$p.cam_layer.linear1.bias", BOTTLENECK / 2, BOTTLENECK)?
+            let m2 = lin_of(mut ld, "$p.cam_layer.linear2.weight", "$p.cam_layer.linear2.bias", GROWTH, BOTTLENECK / 2)?
+            layers.push(CamLayer { bn, lin1, local, m1, m2, dil: BLOCK_DIL[bi] })
+            g += 1
+        }
+        blocks.push(layers)
+        let cfull = BLOCK_IN[bi] + GROWTH * BLOCK_LAYERS[bi]
+        let p = "xvector.transit${bi + 1}"
+        let bn = bn_of(mut ld, "$p.nonlinear.batchnorm", cfull)?
+        let lin = if bi < 2 { lin_of(mut ld, "$p.linear.weight", "", cfull / 2, cfull)? } else { lin_of(mut ld, "onnx::Conv_4567", "onnx::Conv_4568", 512, cfull)? }
+        transits.push(Transit { bn, lin })
+    }
+    let dense = lin_of(mut ld, "xvector.dense.linear.weight", "", DIM, 1024)?
+    let rm = ld.take("xvector.dense.nonlinear.batchnorm.running_mean", DIM)?
+    let rv = ld.take("xvector.dense.nonlinear.batchnorm.running_var", DIM)?
+    let dscale: Vec<f32> = []
+    for i in 0..DIM {
+        dscale.push((1.0 / std.f64.sqrt(rv[i].to_f64() + EPS)).to_f32())
+    }
+    let nparams = ld.n
+    Campp { conv1, l10a, l10b, l10s, l11a, l11b, l20a, l20b, l20s, l21a, l21b, conv2, tdnn, blocks, transits, dense, dmean: rm, dscale, nparams }
+}
+
+/// Parameters read from the file.
+pub fn Campp.params(c: Campp) -> u64 {
+    c.nparams
+}
+
+priv fn relu(mut x: [f32]) {
+    for i in 0..x.len() {
+        if x[i] < 0.0f32 {
+            x[i] = 0.0f32
+        }
+    }
+}
+
+/// A 3x3 conv (padding 1, frequency stride sf, time stride 1) on x ([f][t][c], f rows of t frames), or a 1x1 one
+/// (`taps` = 1, no padding). Out: [fo][t][cout] and fo.
+priv fn conv2d(cv: Conv, x: [f32], f: u64, t: u64, sf: u64, taps: u64) -> (Vec<f32>, u64) {
+    let c = cv.cin
+    let fo = if taps == 9 { (f - 1) / sf + 1 } else { (f - 1) / sf + 1 }
+    let k = taps * c
+    let cols: Vec<f32> = Vec.filled(fo * t * k, 0.0f32)
+    for a in 0..fo {
+        for tt in 0..t {
+            let row = (a * t + tt) * k
+            if taps == 1 {
+                let src = (a * sf * t + tt) * c
+                for ci in 0..c {
+                    cols[row + ci] = x[src + ci]
+                }
+                continue
+            }
+            for kh in 0..3 {
+                let fi = (a * sf + kh).to_i64() - 1
+                if fi < 0 || fi >= f.to_i64() {
+                    continue
+                }
+                for kw in 0..3 {
+                    let ti = (tt + kw).to_i64() - 1
+                    if ti < 0 || ti >= t.to_i64() {
+                        continue
+                    }
+                    let src = (fi.to_u64() * t + ti.to_u64()) * c
+                    let dst = row + (kh * 3 + kw) * c
+                    for ci in 0..c {
+                        cols[dst + ci] = x[src + ci]
+                    }
+                }
+            }
+        }
+    }
+    (cv.lin.apply(cols, fo * t), fo)
+}
+
+/// A residual block of the FCM: relu(convB(relu(convA(x))) + shortcut(x)); the shortcut is a strided 1x1 conv
+/// when `sc` is given, else x itself.
+priv fn res_block(a: Conv, b: Conv, sc: Option<view Conv>, x: [f32], f: u64, t: u64, sf: u64) -> (Vec<f32>, u64) {
+    let (h, fo) = conv2d(a, x, f, t, sf, 9)
+    relu(mut h)
+    let (y, _) = conv2d(b, h, fo, t, 1, 9)
+    if sc is .Some(s) {
+        let (r, _) = conv2d(s, x, f, t, sf, 1)
+        for i in 0..y.len() {
+            y[i] = y[i] + r[i]
+        }
+    } else {
+        for i in 0..y.len() {
+            y[i] = y[i] + x[i]
+        }
+    }
+    relu(mut y)
+    (y, fo)
+}
+
+/// The FCM front end: [T][320] with channel index c * 10 + f.
+priv fn Campp.fcm(c: Campp, feats: [f32], t: u64) -> Vec<f32> {
+    // [B,T,80] -> one channel over (80 frequencies, T frames)
+    let x: Vec<f32> = Vec.filled(80 * t, 0.0f32)
+    for tt in 0..t {
+        for f in 0..80 {
+            x[f * t + tt] = feats[tt * 80 + f]
+        }
+    }
+    let (h, f1) = conv2d(c.conv1, x, 80, t, 1, 9)
+    relu(mut h)
+    let (h1, f2) = res_block(c.l10a, c.l10b, .Some(c.l10s), h, f1, t, 2)
+    let (h2, f3) = res_block(c.l11a, c.l11b, .None, h1, f2, t, 1)
+    let (h3, f4) = res_block(c.l20a, c.l20b, .Some(c.l20s), h2, f3, t, 2)
+    let (h4, f5) = res_block(c.l21a, c.l21b, .None, h3, f4, t, 1)
+    let (h5, f6) = conv2d(c.conv2, h4, f5, t, 2, 9)
+    relu(mut h5)
+    let out: Vec<f32> = Vec.filled(t * 32 * f6, 0.0f32)
+    for f in 0..f6 {
+        for tt in 0..t {
+            for ch in 0..32 {
+                out[tt * 32 * f6 + ch * f6 + f] = h5[(f * t + tt) * 32 + ch]
+            }
+        }
+    }
+    out
+}
+
+/// A 1D conv on x ([t][cin]) with `taps` taps, dilation d, padding `pad` and stride `st`: [to][cout] and to.
+priv fn conv1d(cv: Conv, x: [f32], t: u64, taps: u64, d: u64, pad: u64, st: u64) -> (Vec<f32>, u64) {
+    let c = cv.cin
+    let to = (t + 2 * pad - d * (taps - 1) - 1) / st + 1
+    let k = taps * c
+    let cols: Vec<f32> = Vec.filled(to * k, 0.0f32)
+    for o in 0..to {
+        for p in 0..taps {
+            let ti = (o * st + p * d).to_i64() - pad.to_i64()
+            if ti < 0 || ti >= t.to_i64() {
+                continue
+            }
+            let src = ti.to_u64() * c
+            let dst = o * k + p * c
+            for ci in 0..c {
+                cols[dst + ci] = x[src + ci]
+            }
+        }
+    }
+    (cv.lin.apply(cols, to), to)
+}
+
+/// One CAM layer on the first `cin` channels of `blk` ([t][stride]); its 32 new channels go to cin..cin + 32.
+priv fn cam_layer(l: CamLayer, mut blk: [f32], stride: u64, cin: u64, t: u64) {
+    let xin: Vec<f32> = Vec.filled(t * cin, 0.0f32)
+    for tt in 0..t {
+        for ch in 0..cin {
+            let v = blk[tt * stride + ch] * l.bn.s[ch] + l.bn.b[ch]
+            xin[tt * cin + ch] = if v > 0.0f32 { v } else { 0.0f32 }
+        }
+    }
+    let h = l.lin1.apply(xin, t)
+    relu(mut h)
+    let (y, _) = conv1d(l.local, h, t, 3, l.dil, l.dil, 1)
+    // context: the mean over all frames plus the mean over the frame's 100-frame segment (the last one partial)
+    let nb = BOTTLENECK
+    let g: Vec<f64> = Vec.filled(nb, 0.0)
+    for tt in 0..t {
+        for ch in 0..nb {
+            g[ch] = g[ch] + h[tt * nb + ch].to_f64()
+        }
+    }
+    let nseg = (t + SEG - 1) / SEG
+    let ctx: Vec<f32> = Vec.filled(nseg * nb, 0.0f32)
+    for sg in 0..nseg {
+        let a = sg * SEG
+        let e = std.num.min(a + SEG, t)
+        let s: Vec<f64> = Vec.filled(nb, 0.0)
+        for tt in a..e {
+            for ch in 0..nb {
+                s[ch] = s[ch] + h[tt * nb + ch].to_f64()
+            }
+        }
+        for ch in 0..nb {
+            ctx[sg * nb + ch] = (g[ch] / t.to_f64() + s[ch] / (e - a).to_f64()).to_f32()
+        }
+    }
+    let z = l.m1.apply(ctx, nseg)
+    relu(mut z)
+    let m = l.m2.apply(z, nseg)
+    for i in 0..m.len() {
+        m[i] = 1.0f32 / (1.0f32 + std.f32.exp(-m[i]))
+    }
+    for tt in 0..t {
+        let sg = tt / SEG
+        for j in 0..GROWTH {
+            blk[tt * stride + cin + j] = y[tt * GROWTH + j] * m[sg * GROWTH + j]
+        }
+    }
+}
+
+/// BN + ReLU on all `c` channels of x ([t][c]), then the transition's 1x1 conv.
+priv fn transit(tr: Transit, x: [f32], c: u64, t: u64) -> Vec<f32> {
+    let xin: Vec<f32> = Vec.filled(t * c, 0.0f32)
+    for i in 0..t * c {
+        let ch = i % c
+        let v = x[i] * tr.bn.s[ch] + tr.bn.b[ch]
+        xin[i] = if v > 0.0f32 { v } else { 0.0f32 }
+    }
+    tr.lin.apply(xin, t)
+}
+
+/// The TDNN output, every block and transition, and the pooled stats ([1024]); `sums` gets the checksums of the
+/// FCM output, the TDNN output and the stats.
+priv fn Campp.stats(c: Campp, feats: [f32], t: u64, mut sums: Vec<f64>) -> Vec<f32> {
+    let fc = c.fcm(feats, t)
+    sums.push(total(fc))
+    let (x, tp) = conv1d(c.tdnn, fc, t, 5, 1, 2, 2)
+    relu(mut x)
+    sums.push(total(x))
+    let cur = x
+    for bi in 0..3 {
+        let c0 = BLOCK_IN[bi]
+        let cfull = c0 + GROWTH * BLOCK_LAYERS[bi]
+        let blk: Vec<f32> = Vec.filled(tp * cfull, 0.0f32)
+        for tt in 0..tp {
+            for ch in 0..c0 {
+                blk[tt * cfull + ch] = cur[tt * c0 + ch]
+            }
+        }
+        let layers = c.blocks.get_view(bi) ?? return []
+        for l in 0..layers.len() {
+            cam_layer(layers[l], mut blk, cfull, c0 + GROWTH * l, tp)
+        }
+        let tr = c.transits.get_view(bi) ?? return []
+        cur = transit(tr, blk, cfull, tp)
+    }
+    relu(mut cur)
+    // mean and unbiased standard deviation over time
+    let nc: u64 = 512
+    let st: Vec<f32> = Vec.filled(2 * nc, 0.0f32)
+    for ch in 0..nc {
+        let s = 0.0
+        for tt in 0..tp {
+            s += cur[tt * nc + ch].to_f64()
+        }
+        let mean = s / tp.to_f64()
+        let v = 0.0
+        for tt in 0..tp {
+            let d = cur[tt * nc + ch].to_f64() - mean
+            v += d * d
+        }
+        let var = v / tp.to_f64() * tp.to_f64() / (tp - 1).to_f64()
+        st[ch] = mean.to_f32()
+        st[nc + ch] = std.f64.sqrt(var).to_f32()
+    }
+    sums.push(total(st))
+    st
+}
+
+priv fn total(x: [f32]) -> f64 {
+    let s = 0.0
+    for v in x {
+        s += v.to_f64()
+    }
+    s
+}
+
+/// The embedding of t frames (t x 80 features, mean-normalised); t must be at least 3.
+pub fn Campp.embed(c: Campp, feats: [f32], t: u64) -> Vec<f32> {
+    let sums: Vec<f64> = []
+    let st = c.stats(feats, t, mut sums)
+    let e = c.dense.apply(st, 1)
+    for i in 0..DIM {
+        e[i] = (e[i] - c.dmean[i]) * c.dscale[i]
+    }
+    e
+}
+
+/// Checksums of the FCM output, the TDNN output and the pooled stats (tests against the reference interpreter).
+pub fn Campp.stage_sums(c: Campp, feats: [f32], t: u64) -> Vec<f64> {
+    let sums: Vec<f64> = []
+    let _ = c.stats(feats, t, mut sums)
+    sums
+}

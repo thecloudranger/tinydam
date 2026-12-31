@@ -1,0 +1,51 @@
+// The CAM++ front end against kaldi-native-fbank (gold data from scripts/diar/make_gold.py, research/diar/gold/;
+// the tests pass without checking anything when the gold data is not there).
+
+test "frame count with snip_edges" {
+    assert dam.speakers.fbank.num_frames(399) == 0
+    assert dam.speakers.fbank.num_frames(400) == 1
+    assert dam.speakers.fbank.num_frames(559) == 1
+    assert dam.speakers.fbank.num_frames(560) == 2
+    assert dam.speakers.fbank.num_frames(24000) == 148
+}
+
+test "mean norm leaves every bin at zero mean" {
+    let m: Vec<f32> = []
+    for i in 0..3 * 80 {
+        m.push((i % 7).to_f32())
+    }
+    dam.speakers.fbank.mean_norm(mut m, 3)
+    let s = 0.0f32
+    for i in 0..3 {
+        s = s + m[i * 80 + 5]
+    }
+    assert std.f32.abs(s) < 0.000_01f32
+}
+
+test "fbank matches kaldi-native-fbank on real windows" {
+    provide { std.sys.Host } {
+        provide { dam.num.Libm } {
+            let fb = dam.speakers.fbank.Fbank.new()
+            let worst = 0.0f32
+            let n: u64 = 0
+            for name in ["majed0", "majed1", "majed2", "majed3s", "amman-street-0", "curly-hair-3", "uae-economy-1", "wanassa-18-4", "cairo-tech-2"] {
+                let pcm = dam.speakers.gold.read_f32("research/diar/gold/win-$name.pcm.f32")
+                let gold = dam.speakers.gold.read_f32("research/diar/gold/win-$name.fbank.f32")
+                if pcm.is_empty() || gold.is_empty() {
+                    continue
+                }
+                let got = fb.window(pcm)
+                assert got.len() == gold.len()
+                for i in 0..got.len() {
+                    let d = std.f32.abs(got[i] - gold[i])
+                    if d > worst {
+                        worst = d
+                    }
+                }
+                n += 1
+            }
+            let _ = dbg("fbank: $n windows, max abs error ${worst}")
+            assert worst < 0.002f32
+        }
+    }
+}

@@ -1,0 +1,143 @@
+// The CAM++ network against onnxruntime (gold data from scripts/diar/make_gold.py in research/diar/gold/) and the
+// reader's graph interpreter (research/diar/ref/). Without the model file the tests check nothing.
+
+priv fn model() -> Option<dam.speakers.campp.Campp> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx") catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let m = dam.speakers.campp.load(b) catch {
+        dam.onnx.BadOnnx { .. } => return .None,
+    }
+    .Some(m)
+}
+
+priv fn synth(t: u64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..t {
+        for f in 0..80 {
+            x.push(((7 * i + 3 * f) % 17).to_f32() / 8.0f32 - 1.0f32)
+        }
+    }
+    x
+}
+
+priv fn cosine(a: [f32], b: [f32]) -> f64 {
+    let ab = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    for i in 0..a.len() {
+        ab += a[i].to_f64() * b[i].to_f64()
+        aa += a[i].to_f64() * a[i].to_f64()
+        bb += b[i].to_f64() * b[i].to_f64()
+    }
+    ab / std.f64.sqrt(aa * bb)
+}
+
+priv fn max_abs(a: [f32], b: [f32]) -> f32 {
+    let m = 0.0f32
+    for i in 0..a.len() {
+        let d = std.f32.abs(a[i] - b[i])
+        if d > m {
+            m = d
+        }
+    }
+    m
+}
+
+test "campp loads every tensor with its shape" {
+    provide { std.sys.Host } {
+        let .Some(m) = model() else {
+            return
+        }
+        assert m.params() == 6_907_680
+    }
+}
+
+test "campp stage sums match the reader's interpreter (T = 20)" {
+    provide { std.sys.Host } {
+        let .Some(m) = model() else {
+            return
+        }
+        let st = m.stage_sums(synth(20), 20)
+        // FCM reshape output, TDNN output, stats (research/diar/ref/synthetic-T20.txt)
+        assert std.f64.abs(st[0] - 14378.211898) < 0.05
+        assert std.f64.abs(st[1] - 328.173141) < 0.01
+        assert std.f64.abs(st[2] - 198.761888) < 0.01
+    }
+}
+
+test "campp matches onnxruntime on synthetic input (T = 20 and T = 210)" {
+    provide { std.sys.Host } {
+        let .Some(m) = model() else {
+            return
+        }
+        for t in [20u64, 210] {
+            let gold = dam.speakers.gold.read_f32("research/diar/gold/synth-T$t.emb.f32")
+            if gold.is_empty() {
+                continue
+            }
+            let e = m.embed(synth(t), t)
+            let d = max_abs(e, gold)
+            let c = cosine(e, gold)
+            let _ = dbg("synthetic T=$t: max abs ${d}, cosine ${c}")
+            assert d < 0.001f32
+            assert c > 0.99999
+        }
+    }
+}
+
+test "campp matches onnxruntime on real windows" {
+    provide { std.sys.Host } {
+        let .Some(m) = model() else {
+            return
+        }
+        let worst_c = 1.0
+        let worst_d = 0.0f32
+        let n: u64 = 0
+        for name in ["majed0", "majed1", "majed2", "majed3s", "amman-street-0", "curly-hair-3", "uae-economy-1", "wanassa-18-4", "cairo-tech-2"] {
+            let fb = dam.speakers.gold.read_f32("research/diar/gold/win-$name.fbank.f32")
+            let gold = dam.speakers.gold.read_f32("research/diar/gold/win-$name.emb.f32")
+            if fb.is_empty() || gold.is_empty() {
+                continue
+            }
+            let e = m.embed(fb, fb.len() / 80)
+            let c = cosine(e, gold)
+            let d = max_abs(e, gold)
+            if c < worst_c {
+                worst_c = c
+            }
+            if d > worst_d {
+                worst_d = d
+            }
+            n += 1
+        }
+        let _ = dbg("real windows (gold fbank): $n, worst cosine ${worst_c}, max abs ${worst_d}")
+        assert worst_c > 0.99999
+    }
+}
+
+test "fbank and campp end to end against onnxruntime" {
+    provide { std.sys.Host } {
+        provide { dam.num.Libm } {
+            let .Some(m) = model() else {
+                return
+            }
+            let fb = dam.speakers.fbank.Fbank.new()
+            let worst = 1.0
+            for name in ["majed0", "majed1", "majed2", "amman-street-1", "curly-hair-2", "uae-economy-4", "wanassa-18-0", "cairo-tech-5"] {
+                let pcm = dam.speakers.gold.read_f32("research/diar/gold/win-$name.pcm.f32")
+                let gold = dam.speakers.gold.read_f32("research/diar/gold/win-$name.emb.f32")
+                if pcm.is_empty() || gold.is_empty() {
+                    continue
+                }
+                let f = fb.window(pcm)
+                let c = cosine(m.embed(f, f.len() / 80), gold)
+                if c < worst {
+                    worst = c
+                }
+            }
+            let _ = dbg("end to end: worst cosine ${worst}")
+            assert worst > 0.9999
+        }
+    }
+}

@@ -2,6 +2,7 @@ Package {
     name: "tinydam"
     version: "0.1.0"
     entry: "dam.main"
+    src: "src"
     ffi: Ffi {
         symbols: ["logf", "atanf", "cosf", "sinf", "log", "cos", "pow", "__sincos_stret", "dam_mtl_*", "dam_mic_*"]
         macos: Link {
