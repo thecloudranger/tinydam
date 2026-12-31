@@ -27,6 +27,9 @@ pub struct Ks {
     zero_span: i32
     gemm_mma: i32
     gemm_mmd: i32
+    gemm_mmd_nn: i32
+    gemm_mmd16: i32
+    gemm_mmd16_nn: i32
 }
 
 /// A Linear: weights n x k (row-major), bias (or none). `q8`: also int8 codes and row scales, for few rows.
@@ -149,11 +152,14 @@ pub fn kernels() -> Ks needs { dam.gpu.Metal } {
         zero_span: kn("zero_span"),
         gemm_mma: kn("gemm_mma"),
         gemm_mmd: kn("gemm_mmd"),
+        gemm_mmd_nn: kn("gemm_mmd_nn"),
+        gemm_mmd16: kn("gemm_mmd16"),
+        gemm_mmd16_nn: kn("gemm_mmd16_nn"),
     }
 }
 
 pub fn Ks.all_found(k: Ks) -> bool {
-    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma, k.gemm_mmd]
+    let v: Vec<i32> = [k.gemm_nt, k.gemm_nn, k.attn_softmax, k.bias_norm, k.bypass, k.add_row, k.widen, k.copy_cols, k.downsample, k.up_combine, k.nonlin_in, k.nonlin_out, k.glu, k.conv_dw, k.conv3, k.convnext_dw, k.im2col, k.zero_span, k.gemm_mma, k.gemm_mmd, k.gemm_mmd_nn, k.gemm_mmd16, k.gemm_mmd16_nn]
     for x in v {
         if x < 0 {
             return false
@@ -425,12 +431,28 @@ priv fn gm(m: u64, n: u64, k: u64) -> Gm {
 }
 
 priv fn gemm(r: Run, nn: bool, a: dam.gpu.Buf, b: dam.gpu.Buf, bias: dam.gpu.Buf, scale: dam.gpu.Buf, c: dam.gpu.Buf, res: dam.gpu.Buf, g: Gm) needs { dam.gpu.Metal } {
-    let mma = !nn && g.k % 8 == 0 && r.mma
-    let k = if nn { r.ks.gemm_nn } else if mma { (if r.direct { r.ks.gemm_mmd } else { r.ks.gemm_mma }) } else { r.ks.gemm_nt }
     let p: Vec<u32> = [u(g.m), u(g.n), u(g.k), u(g.lda), u(g.ldb), u(g.ldc), u(g.aoff), u(g.boff), u(g.coff), u(g.zh), u(g.a_zb), u(g.a_zh), u(g.b_zb), u(g.b_zh), u(g.c_zb), u(g.c_zh), u(g.flags), u(g.rpp), u(g.blk), u(g.roff), u(g.r_zb)]
-    let tx: u64 = if mma { 128 } else { 16 }
-    let ty: u64 = if mma { 1 } else { 16 }
-    dam.gpu.run3(k, [a.h, b.h, bias.h, scale.h, c.h, res.h], p, (g.n + 63) / 64, (g.m + 63) / 64, g.zb * g.zh, tx, ty)
+    let bufs: Vec<u64> = [a.h, b.h, bias.h, scale.h, c.h, res.h]
+    let z = g.zb * g.zh
+    if r.mma && r.direct {
+        if g.n <= 16 {
+            let k = if nn { r.ks.gemm_mmd16_nn } else { r.ks.gemm_mmd16 }
+            dam.gpu.run3(k, bufs, p, (g.n + 15) / 16, (g.m + 127) / 128, z, 128, 1)
+        } else {
+            if nn {
+                dam.gpu.run3(r.ks.gemm_mmd_nn, bufs, p, (g.n + 63) / 64, (g.m + 63) / 64, z, 128, 1)
+            } else {
+                dam.gpu.run3(r.ks.gemm_mmd, bufs, p, (g.n + 63) / 64, (g.m + 127) / 128, z, 256, 1)
+            }
+        }
+        return
+    }
+    if r.mma && !nn && g.k % 8 == 0 {
+        dam.gpu.run3(r.ks.gemm_mma, bufs, p, (g.n + 63) / 64, (g.m + 63) / 64, z, 128, 1)
+        return
+    }
+    let k = if nn { r.ks.gemm_nn } else { r.ks.gemm_nt }
+    dam.gpu.run3(k, bufs, p, (g.n + 63) / 64, (g.m + 63) / 64, z, 16, 16)
 }
 
 /// out = x W^T + b over `rows` rows; `flags` adds SwooshL/R (in blocks of `blk` values of pieces of `rpp` rows)
@@ -484,7 +506,8 @@ priv fn attn_weights(mut r: Run, l: GLayer, x: dam.gpu.Buf, nb: u64, t: u64, pe:
     g.c_zb = h * t * t
     g.c_zh = t * t
     gemm(r, false, y, y, y, y, sc, sc, g)
-    dam.gpu.run1(r.ks.attn_softmax, [sc.h, y.h, p.h], [u(t), u(h), u(l.pd), u(w), u(qdim)], nb * h * t, 32)
+    let nrow = nb * h * t
+    dam.gpu.run1(r.ks.attn_softmax, [sc.h, y.h, p.h], [u(t), u(h), u(l.pd), u(w), u(qdim), u(nrow)], (nrow * 16 + 255) / 256, 256)
     give(mut r, y)
     give(mut r, p)
     sc

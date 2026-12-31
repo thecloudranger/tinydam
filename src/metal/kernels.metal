@@ -229,38 +229,51 @@ static inline float lanes_sum(float s) {
 }
 
 // Attention weights: scores (rows of t, per piece and head) plus the positional terms, then softmax per row
-// (dam.encoder `attn_weights`, dam.num `softmax`). One simdgroup per row.
-// p: t, heads, pd, w (row width of y), qdim
+// (dam.encoder `attn_weights`, dam.num `softmax`). Each half of a simdgroup (16 lanes, the NEON code's 16 sums)
+// takes one row. p: t, heads, pd, w (row width of y), qdim, rows
 kernel void attn_softmax(device float *sc [[buffer(0)]], device const float *y [[buffer(1)]],
                          device const float *pp [[buffer(2)]], constant uint *p [[buffer(3)]],
-                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+                         uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint t = p[0], h = p[1], pd = p[2], w = p[3], qdim = p[4];
-    uint b = row / (h * t), rem = row % (h * t);
+    uint row = gid / 16, l = lane % 16, base = lane - l;
+    bool live = row < p[5];
+    uint rw = live ? row : 0;
+    uint b = rw / (h * t), rem = rw % (h * t);
     uint hh = rem / t, i = rem % t;
-    device float *s = sc + (ulong)row * t;
+    device float *s = sc + (ulong)rw * t;
     device const float *pq = y + (ulong)(b * t + i) * w + 2 * qdim + hh * pd;
     uint n0 = t - 1 - i;
     float m = -FLT_MAX;
-    for (uint j = lane; j < t; j += 32) {
-        float v = s[j];
-        for (uint c = 0; c < pd; c++) v = v + pq[c] * pp[(n0 + j) * h * pd + hh * pd + c];
-        s[j] = v;
-        m = v > m ? v : m;
+    if (live) {
+        for (uint j = l; j < t; j += 16) {
+            float v = s[j];
+            for (uint c = 0; c < pd; c++) v = v + pq[c] * pp[(n0 + j) * h * pd + hh * pd + c];
+            s[j] = v;
+            m = v > m ? v : m;
+        }
     }
-    m = simd_max(m);
-    simdgroup_barrier(mem_flags::mem_device);
+    for (ushort o = 8; o > 0; o /= 2) {
+        float u = simd_shuffle_xor(m, o);
+        m = u > m ? u : m;
+    }
     uint n16 = t / 16 * 16;
     float acc = 0.0f;
-    if (lane < 16) {
-        for (uint j = lane; j < n16; j += 16) {
+    if (live) {
+        for (uint j = l; j < n16; j += 16) {
             float e = neon_exp2(maxf((s[j] - m) * LOG2_E, -126.0f));
             s[j] = e;
             acc = acc + e;
         }
     }
-    float sum = lanes_sum(acc);
+    float v[16];
+    for (ushort k = 0; k < 16; k++) v[k] = simd_shuffle(acc, ushort(base + k));
+    float l0 = (v[0] + v[4]) + (v[8] + v[12]);
+    float l1 = (v[1] + v[5]) + (v[9] + v[13]);
+    float l2 = (v[2] + v[6]) + (v[10] + v[14]);
+    float l3 = (v[3] + v[7]) + (v[11] + v[15]);
+    float sum = (l0 + l1) + (l2 + l3);
     float inv = 0.0f;
-    if (lane == 0) {
+    if (live && l == 0) {
         for (uint j = n16; j < t; j++) {
             float e = d_exp(s[j] - m);
             s[j] = e;
@@ -268,9 +281,11 @@ kernel void attn_softmax(device float *sc [[buffer(0)]], device const float *y [
         }
         inv = 1.0f / sum;
     }
-    inv = simd_broadcast(inv, 0);
+    inv = simd_shuffle(inv, ushort(base));
     simdgroup_barrier(mem_flags::mem_device);
-    for (uint j = lane; j < t; j += 32) s[j] = s[j] * inv;
+    if (live) {
+        for (uint j = l; j < t; j += 16) s[j] = s[j] * inv;
+    }
 }
 
 // BiasNorm per row of d: x * scale / sqrt(mean((x - bias)^2)). p: d, scale bits
@@ -586,25 +601,26 @@ kernel void gemm_mma(device const float *A [[buffer(0)]], device const float *B 
     }
 }
 
-// gemm_mma without threadgroup tiles: fragments load straight from device memory. An 8-row block that starts past
-// M (or N) reads rows from 0 instead; one that ends past it reads up to 7 rows past the end (every buffer has
-// slack after its end). Those results are never stored.
-kernel void gemm_mmd(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],
-                     device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],
-                     device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]],
-                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float St[4][64];
+// The GEMM with simdgroup_matrix and no threadgroup tiles: fragments load straight from device memory. Each
+// simdgroup has FM x FN fragments; WM x WN simdgroups. The k below K / 8 * 8 go through multiply-accumulates (each a
+// fused chain over its 8 k in order, checked by gpu-selftest), the rest of each output's chain is plain fma, so the
+// order per output is the CPU path's. An 8-row (or column) block that starts past M (N) reads from 0 instead; one
+// that ends past it reads a few rows past the end (every buffer has slack after its end). Those results are never
+// stored.
+template <bool NN, uint WM, uint WN, uint FM, uint FN>
+static inline void mmd_body(device const float *A, device const float *B, device const float *bias, device const float *scale,
+                            device float *C, device const float *R, constant GemmP &p, uint3 tg, uint sg, uint lane,
+                            threadgroup float *St) {
+    const uint TM = WM * FM * 8, TN = WN * FN * 8;
     uint z = tg.z;
     uint zb = z / p.zh, zi = z % p.zh;
     device const float *a = A + p.aoff + zb * p.a_zb + zi * p.a_zh;
     device const float *b = B + p.boff + zb * p.b_zb + zi * p.b_zh;
-    uint m0 = tg.y * 64, n0 = tg.x * 64;
+    uint sm = tg.y * TM + (sg / WN) * FM * 8, sn = tg.x * TN + (sg % WN) * FN * 8;
     bool q8 = (p.flags & G_Q8) != 0;
-    uint sm = m0 + (sg / 2) * 32, sn = n0 + (sg % 2) * 32;
-    threadgroup float *st = St[sg];
-    simdgroup_float8x8 acc[4][4];
-    _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) {
+    threadgroup float *st = St + sg * 64;
+    simdgroup_float8x8 acc[FM][FN];
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < FN; j++) {
         for (uint q = lane; q < 64; q += 32) {
             uint n = sn + j * 8 + q % 8;
             st[q] = (!q8 && (p.flags & G_BIAS) && n < p.N) ? bias[n] : 0.0f;
@@ -612,33 +628,42 @@ kernel void gemm_mmd(device const float *A [[buffer(0)]], device const float *B 
         simdgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 init;
         simdgroup_load(init, st, 8);
-        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) acc[i][j] = init;
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; i++) acc[i][j] = init;
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
-    device const float *ar[4];
-    device const float *br[4];
-    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) {
-        uint m = sm + i * 8, n = sn + i * 8;
+    device const float *ar[FM];
+    device const float *br[FN];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; i++) {
+        uint m = sm + i * 8;
         ar[i] = a + (ulong)(m < p.M ? m : 0) * p.lda;
-        br[i] = b + (ulong)(n < p.N ? n : 0) * p.ldb;
     }
-    for (uint k = 0; k < p.K; k += 8) {
-        simdgroup_float8x8 x[4], y[4];
-        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) simdgroup_load(x[i], ar[i] + k, p.lda);
-        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_load(y[j], br[j] + k, p.ldb, ulong2(0, 0), true);
-        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++)
-            _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) simdgroup_multiply_accumulate(acc[i][j], x[i], y[j], acc[i][j]);
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < FN; j++) {
+        uint n = sn + j * 8;
+        n = n < p.N ? n : 0;
+        br[j] = NN ? b + n : b + (ulong)n * p.ldb;
+    }
+    uint k8 = p.K / 8 * 8;
+    for (uint k = 0; k < k8; k += 8) {
+        simdgroup_float8x8 x[FM], y[FN];
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; i++) simdgroup_load(x[i], ar[i] + k, p.lda);
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < FN; j++) {
+            if (NN) simdgroup_load(y[j], br[j] + (ulong)k * p.ldb, p.ldb);
+            else simdgroup_load(y[j], br[j] + k, p.ldb, ulong2(0, 0), true);
+        }
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; i++)
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < FN; j++) simdgroup_multiply_accumulate(acc[i][j], x[i], y[j], acc[i][j]);
     }
     device float *c = C + p.coff + zb * p.c_zb + zi * p.c_zh;
     device const float *rr = R + p.roff + zb * p.r_zb + zi * p.c_zh;
-    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4; i++) {
-        _Pragma("clang loop unroll(full)") for (uint j = 0; j < 4; j++) {
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < FM; i++) {
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < FN; j++) {
             simdgroup_store(acc[i][j], st, 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint q = lane; q < 64; q += 32) {
                 uint m = sm + i * 8 + q / 8, n = sn + j * 8 + q % 8;
                 if (m < p.M && n < p.N) {
                     float v = st[q];
+                    for (uint k = k8; k < p.K; k++) v = fma(a[(ulong)m * p.lda + k], NN ? b[(ulong)k * p.ldb + n] : b[(ulong)n * p.ldb + k], v);
                     if (q8) v = fma(v, scale[n], (p.flags & G_BIAS) ? bias[n] : 0.0f);
                     if (p.flags & (G_SWL | G_SWR)) v = swoosh_at(v, (m % p.rpp) * p.N + n, p.rpp * p.N, p.blk, (p.flags & G_SWL) != 0);
                     if (p.flags & G_RESID) v = rr[m * p.ldc + n] + v;
@@ -649,3 +674,19 @@ kernel void gemm_mmd(device const float *A [[buffer(0)]], device const float *B 
         }
     }
 }
+
+#define MMD_KERNEL(NAME, NN, WM, WN, FM, FN)                                                                              \
+    kernel void NAME(device const float *A [[buffer(0)]], device const float *B [[buffer(1)]],                          \
+                     device const float *bias [[buffer(2)]], device const float *scale [[buffer(3)]],                   \
+                     device float *C [[buffer(4)]], device const float *R [[buffer(5)]], constant GemmP &p [[buffer(6)]], \
+                     uint3 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],             \
+                     uint lane [[thread_index_in_simdgroup]]) {                                                         \
+        threadgroup float St[WM * WN * 64];                                                                            \
+        mmd_body<NN, WM, WN, FM, FN>(A, B, bias, scale, C, R, p, tg, sg, lane, St);                                     \
+    }
+
+// 128 x 64 tiles (4 x 2 simdgroups of 32 x 32; 64 x 64 for A B), and 128 x 16 tiles for narrow outputs (4 x 1 of 32 x 16)
+MMD_KERNEL(gemm_mmd, false, 4, 2, 4, 4)
+MMD_KERNEL(gemm_mmd_nn, true, 2, 2, 4, 4)
+MMD_KERNEL(gemm_mmd16, false, 4, 1, 4, 2)
+MMD_KERNEL(gemm_mmd16_nn, true, 4, 1, 4, 2)
