@@ -1,0 +1,88 @@
+/// `tinydam gpu-selftest`: the GPU's arithmetic against the CPU's, bit for bit, on random values.
+namespace dam.gpucheck
+
+priv fn cpu_op(op: u64, x: f32, y: f32, z: f32) -> f32 {
+    if op == 0 {
+        x * y + z
+    } else if op == 1 {
+        std.f32.fma(x, y, z)
+    } else if op == 2 {
+        x / y
+    } else if op == 3 {
+        std.f32.sqrt(std.f32.abs(x))
+    } else if op == 4 {
+        dam.num.exp(x)
+    } else if op == 5 {
+        dam.num.ln(std.f32.abs(x))
+    } else if op == 6 {
+        dam.num.tanh(x)
+    } else if op == 7 {
+        dam.num.sigmoid(x)
+    } else if op == 8 {
+        let v: [f32; 16] = [x; 16]
+        dam.num.swoosh_l(mut v, 0, 16)
+        v[0]
+    } else {
+        let v: [f32; 1] = [x]
+        dam.num.swoosh_r(mut v, 0, 1)
+        v[0]
+    }
+}
+
+@overflow(wrap)
+/// Random values: sign, an exponent in a range around 1, random mantissa.
+priv fn rnd(mut s: u64, lo: u32, hi: u32) -> f32 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    let r = (s >> 33).to_u32()
+    let e = lo + (r % (hi - lo))
+    s = s * 6364136223846793005 + 1442695040888963407
+    let m = (s >> 41).to_u32()
+    let sign = (s >> 40).to_u32() & 1
+    std.f32.from_bits((sign << 31) | (e << 23) | (m & 0x7f_ffff))
+}
+
+/// Number of ops whose results differ anywhere (and a line per op on stderr).
+@overflow(wrap)
+pub fn run() -> u64 needs { dam.gpu.Metal, std.sys.Stdio } {
+    let k = dam.gpu.Metal.kernel("selftest")
+    let n: u64 = 1 << 20
+    let s: u64 = 12345
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let c: Vec<f32> = []
+    for _ in 0..n {
+        a.push(rnd(mut s, 117, 133))
+        b.push(rnd(mut s, 117, 133))
+        c.push(rnd(mut s, 117, 133))
+    }
+    let ga = dam.gpu.from(a)
+    let gb = dam.gpu.from(b)
+    let gc = dam.gpu.from(c)
+    let go = dam.gpu.alloc(n)
+    let bad_ops: u64 = 0
+    for op in 0..10 {
+        dam.gpu.run1(k, [ga.h, gb.h, gc.h, go.h], [n.to_u32(), op.to_u32()], n / 256, 256)
+        dam.gpu.Metal.commit()
+        let _ = dam.gpu.Metal.wait()
+        let out = go.get(0, n)
+        let diff: u64 = 0
+        let first: u64 = n
+        for i in 0..n {
+            let want = cpu_op(op, a[i], b[i], c[i])
+            if want.to_bits() != out[i].to_bits() && !(want != want && out[i] != out[i]) {
+                if diff == 0 {
+                    first = i
+                }
+                diff += 1
+            }
+        }
+        if diff > 0 {
+            bad_ops += 1
+            let w = cpu_op(op, a[first], b[first], c[first])
+            std.sys.Stdio.eprintln("op $op: $diff of $n differ (first x=${a[first]} y=${b[first]} z=${c[first]}: cpu $w gpu ${out[first]})")
+        } else {
+            std.sys.Stdio.eprintln("op $op: all $n equal")
+        }
+    }
+    bad_ops
+}

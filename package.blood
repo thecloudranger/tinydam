@@ -2,5 +2,12 @@ Package {
     name: "tinydam"
     version: "0.1.0"
     entry: "dam.main"
-    ffi: Ffi { symbols: ["logf", "atanf", "cosf", "sinf", "log", "cos", "pow", "__sincos_stret"] }
+    ffi: Ffi {
+        symbols: ["logf", "atanf", "cosf", "sinf", "log", "cos", "pow", "__sincos_stret", "dam_mtl_*"]
+        macos: Link {
+            c_sources: ["src/metal/bridge.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    }
 }
