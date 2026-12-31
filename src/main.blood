@@ -6,7 +6,7 @@
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
 ///     `--speakers` labels each word with a speaker (CAM++ embeddings of the speech, clustered; dam.speakers):
 ///     `auto` finds the count (at most 8), N gives exactly N. The TSV gets a speaker column, the text a
-///     `[Speaker N]` paragraph per turn, the subtitles a `<v Speaker N>` tag and a cue break at every change. The
+///     `[Speaker N]` paragraph per turn, VTT a `<v Speaker N>` tag, SRT a `Speaker N: ` prefix, and a cue break at every change. The
 ///     speaker model is 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx next to MODEL.tzf unless
 ///     `--speaker-model` says where. Off by default.
 ///   tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]
@@ -58,6 +58,9 @@ priv fn load_speakers(path: str) -> Option<dam.speakers.Speakers> needs { std.sy
             std.sys.Stdio.eprintln("tinydam: $path: $what")
             return .None
         }
+    }
+    if !s.known_model() {
+        std.sys.Stdio.eprintln("tinydam: warning: $path is not the CAM++ file tinydam was checked against (SHA-256 differs); using it anyway")
     }
     .Some(s)
 }

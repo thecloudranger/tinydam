@@ -1,7 +1,7 @@
 /// Words out as text, a TSV of times (start_ms, end_ms, word) or subtitles (SRT, WebVTT). With speaker labels
 /// (one per word, 1..K): the TSV gets a speaker column (start_ms, end_ms, speaker, word), the text a paragraph per
 /// turn starting `[Speaker N]`, and subtitle cues break where the speaker changes and start with the WebVTT voice
-/// tag `<v Speaker N>` (in SRT too).
+/// tag `<v Speaker N>` (SRT: a plain `Speaker N: `).
 namespace dam.format
 
 /// Longest subtitle cue (s) and its most characters, when no sentence ends sooner.
@@ -97,7 +97,7 @@ pub fn render_speakers(ws: [dam.file.Word], spk: [u64], format: str) -> str {
             if format == "srt" {
                 s.push("$k\n")
             }
-            let voice = if on { "<v Speaker ${spk[a]}>" } else { "" }
+            let voice = if !on { "" } else if format == "vtt" { "<v Speaker ${spk[a]}>" } else { "Speaker ${spk[a]}: " }
             s.push("${stamp(ws[a].start, sep)} --> ${stamp(ws[b - 1].end, sep)}\n$voice${std.text.join(t, " ")}\n\n")
             k += 1
         }
