@@ -1,5 +1,5 @@
 /// Words out of tokens and the text touches: sentence ends, capitals, paired quotes (port of text.rs `words`,
-/// `is_end`, `trim_trail`, `cap`, `balance_quotes`, `show_quotes`), and the writing rules of a language from the
+/// `is_end`, `trim_trail`, `cap`, `balance_quotes`, `show_quotes`, `spans`), and the writing rules of a language from the
 /// model file (model.rs `LangInfo`).
 namespace dam.text
 
@@ -143,8 +143,9 @@ pub fn cap(w: str) -> str {
     w.clone()
 }
 
-/// Quote marks that pair up stay; the direction comes from the position first (text.rs `balance_quotes`).
-pub fn balance_quotes(move ws: Vec<str>) -> Vec<str> {
+/// Quote marks that pair up stay; the direction comes from the position first (text.rs `balance_quotes`). Words
+/// left empty stay in place, empty (see `balance_quotes`).
+priv fn balance_texts(ws: [str]) -> Vec<str> {
     let lq: u32 = 0xab
     let rq: u32 = 0xbb
     let cw: Vec<Vec<u32>> = []
@@ -216,11 +217,171 @@ pub fn balance_quotes(move ws: Vec<str>) -> Vec<str> {
     }
     let out: Vec<str> = []
     for cs in cw {
-        if !cs.is_empty() {
-            out.push(str_of(cs))
-        }
+        out.push(str_of(cs))
     }
     out
+}
+
+/// Quote marks that pair up stay (text.rs `balance_quotes`); words left empty go.
+pub fn balance_quotes(move ws: Vec<str>) -> Vec<str> {
+    let out = balance_texts(ws)
+    out.retain { w => !w.is_empty() }
+    out
+}
+
+/// `balance_quotes` on timed words.
+pub fn balance_words(move ws: Vec<W>) -> Vec<W> {
+    let ts: Vec<str> = []
+    for w in ws {
+        ts.push(w.w.clone())
+    }
+    let bt = balance_texts(ts)
+    let out: Vec<W> = []
+    let i: u64 = 0
+    for w in move ws {
+        if !bt[i].is_empty() {
+            out.push(W { w: bt[i].clone(), t: w.t, te: w.te, tw: w.tw })
+        }
+        i += 1
+    }
+    out
+}
+
+/// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the
+/// model often writes trailing punctuation only once it has heard the pause after it) (text.rs `W`, without the
+/// per-token times: tinydam's languages have whole-word units).
+pub struct W {
+    w: str
+    t: f64
+    te: f64
+    tw: f64
+}
+
+priv fn has_alnum(s: str) -> bool {
+    for c in s.chars() {
+        if alnum(c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pieces -> timed words (text.rs `words`); `t0`: the time of frame 0 (s).
+pub fn timed_words(pieces: Vec<str>, toks: [dam.decoder.Token], t0: f64) -> Vec<W> {
+    let out: Vec<W> = []
+    for k in toks {
+        if k.id == EOU_TOKEN {
+            continue
+        }
+        let p = if k.id < pieces.len() { pieces[k.id].clone() } else { "" }
+        let t = t0 + k.frame.to_f64() * 0.04
+        if !out.is_empty() && !p.starts_with("▁") {
+            let last = out.len() - 1
+            out[last].w.push(p)
+            out[last].te = t
+            if has_alnum(p) {
+                out[last].tw = t
+            }
+        } else {
+            out.push(W { w: p.replace("▁", ""), t, te: t, tw: t })
+        }
+    }
+    out.retain { w => !w.w.is_empty() }
+    out
+}
+
+/// How late the transducer writes a word after its sound (s) (text.rs `LAG`).
+const LAG: f64 = 0.32
+
+/// The speech flag of frame f of flags that start at frame f0: none when not known.
+priv fn voiced(vf: [bool], f0: i64, f: i64) -> Option<bool> {
+    let i = f - f0
+    if i < 0 || i.to_u64() >= vf.len() {
+        return .None
+    }
+    .Some(vf[i.to_u64()])
+}
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Word times (s) from emission times (text.rs `spans`): a word ends at its last emission and begins where the
+/// previous word ended (`from` for the first), moved back by the model's delay, with the unvoiced frames at both ends
+/// cut off; words a short gap apart touch. `vf`: the speech flags from frame `f0` on.
+pub fn spans(ws: [W], from0: f64, vf: [bool], f0: i64) -> Vec<(f32, f32)> {
+    let from = from0
+    let sa: Vec<i64> = []
+    let sb: Vec<i64> = []
+    for w in ws {
+        let a0 = std.num.max(std.f64.round((w.t - LAG) / 0.04).to_i64(), std.f64.round(from / 0.04).to_i64())
+        let b = std.f64.round((fmax(w.tw, w.t) + 0.04 - LAG) / 0.04).to_i64()
+        let a = a0
+        b = std.num.max(b, a + 1)
+        while b - a > 1 && voiced(vf, f0, a) == .Some(false) {
+            a += 1
+        }
+        while b - a > 1 && voiced(vf, f0, b - 1) == .Some(false) {
+            b -= 1
+        }
+        sa.push(a)
+        sb.push(b)
+        from = b.to_f64() * 0.04
+    }
+    for i in 1..sa.len() {
+        if sa[i] - sb[i - 1] <= 3 {
+            sb[i - 1] = sa[i]
+        }
+    }
+    let out: Vec<(f32, f32)> = []
+    for i in 0..sa.len() {
+        out.push(((sa[i].to_f64() * 0.04).to_f32(), (sb[i].to_f64() * 0.04).to_f32()))
+    }
+    out
+}
+
+/// The word was decoded from audio that stops at `t` (s), sooner after its sound than the model's delay (text.rs
+/// `heard_until`).
+pub fn heard_until(mut w: W, t: f64) {
+    w.tw = fmax(w.tw, t + LAG - 0.04)
+}
+
+/// Index j of the longest gap between word j and j + 1 (session.rs `longest_pause`).
+pub fn longest_pause(ws: [W]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let g = 0.0
+    if ws.len() < 2 {
+        return .None
+    }
+    for j in 0..ws.len() - 1 {
+        let d = ws[j + 1].t - ws[j].te
+        if d > g {
+            g = d
+            best = .Some(j)
+        }
+    }
+    best
+}
+
+/// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (session.rs `open_end`).
+pub fn open_end(w: str, lang: Lang) -> bool {
+    if lang.code == "km" {
+        return false
+    }
+    let fs = ""
+    std.text.push_scalar(mut fs, lang.full_stop)
+    !is_end(w, lang) || (w.ends_with(fs) && !w.ends_with("..."))
+}
+
+/// Lower case, letters and digits only (text.rs `norm`, to compare words).
+pub fn norm(w: str) -> str {
+    let s = ""
+    for c in std.text.lower(w).chars() {
+        if alnum(c) {
+            std.text.push_scalar(mut s, c)
+        }
+    }
+    s
 }
 
 /// « » as the language writes them.
@@ -253,4 +414,16 @@ test "quotes pair up" {
     let out = balance_quotes(ws)
     assert out.len() == 3
     assert out[0] == "«Да»,"
+}
+
+test "word spans" {
+    // Rust's f64::round: halves away from zero
+    assert std.f64.round(2.5) == 3.0
+    assert std.f64.round(-2.5) == -3.0
+    let ws: Vec<W> = [W { w: "a", t: 1.0, te: 1.0, tw: 1.0 }, W { w: "b", t: 1.2, te: 1.4, tw: 1.4 }]
+    let vf: Vec<bool> = Vec.filled(100, true)
+    let sp = spans(ws, 0.0, vf, 0)
+    let (a0, b0) = sp[0]
+    let (a1, b1) = sp[1]
+    assert a0 == 0.68f32 && b0 == 0.72f32 && a1 == 0.88f32 && b1 == 1.12f32
 }

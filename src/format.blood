@@ -1,0 +1,97 @@
+/// Words out as text, a TSV of times (start_ms, end_ms, word) or subtitles (SRT, WebVTT).
+namespace dam.format
+
+/// Longest subtitle cue (s) and its most characters, when no sentence ends sooner.
+const CUE_SECS: f32 = 6.0
+const CUE_CHARS: u64 = 84
+
+priv fn ms(t: f32) -> i64 {
+    std.f64.round(t.to_f64() * 1000.0).to_i64()
+}
+
+priv fn pad(v: i64, n: u64) -> str {
+    let s = "$v"
+    while s.len() < n {
+        s = "0$s"
+    }
+    s
+}
+
+/// HH:MM:SS,mmm (SRT) or HH:MM:SS.mmm (WebVTT).
+priv fn stamp(t: f32, sep: str) -> str {
+    let m = std.num.max(ms(t), 0)
+    "${pad(m / 3_600_000, 2)}:${pad(m / 60_000 % 60, 2)}:${pad(m / 1000 % 60, 2)}$sep${pad(m % 1000, 3)}"
+}
+
+priv fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn ends(w: str) -> bool {
+    w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("؟") || w.ends_with("…")
+}
+
+/// Cues: runs of words up to a sentence end, CUE_SECS or CUE_CHARS (first word, end word + 1).
+priv fn cues(ws: [dam.file.Word]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let a: u64 = 0
+    let chars: u64 = 0
+    for i in 0..ws.len() {
+        let n = count(ws[i].text)
+        if i > a && (chars + 1 + n > CUE_CHARS || ws[i].end - ws[a].start > CUE_SECS) {
+            out.push((a, i))
+            a = i
+            chars = 0
+        }
+        chars += if chars == 0 { n } else { n + 1 }
+        if ends(ws[i].text) {
+            out.push((a, i + 1))
+            a = i + 1
+            chars = 0
+        }
+    }
+    if a < ws.len() {
+        out.push((a, ws.len()))
+    }
+    out
+}
+
+pub fn render(ws: [dam.file.Word], format: str) -> str {
+    let s = ""
+    if format == "tsv" {
+        for w in ws {
+            s.push("${ms(w.start)}\t${ms(w.end)}\t${w.text}\n")
+        }
+        return s
+    }
+    if format == "srt" || format == "vtt" {
+        let sep = if format == "srt" { "," } else { "." }
+        if format == "vtt" {
+            s.push("WEBVTT\n\n")
+        }
+        let k: u64 = 1
+        for (a, b) in cues(ws) {
+            let t: Vec<str> = []
+            for i in a..b {
+                t.push(ws[i].text.clone())
+            }
+            if format == "srt" {
+                s.push("$k\n")
+            }
+            s.push("${stamp(ws[a].start, sep)} --> ${stamp(ws[b - 1].end, sep)}\n${std.text.join(t, " ")}\n\n")
+            k += 1
+        }
+        return s
+    }
+    let all: Vec<str> = []
+    for w in ws {
+        all.push(w.text.clone())
+    }
+    s.push(std.text.join(all, " "))
+    s.push("\n")
+    s
+}

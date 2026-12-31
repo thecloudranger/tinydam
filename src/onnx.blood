@@ -1,0 +1,297 @@
+/// Just enough of the ONNX format (protobuf) to take the weights out of a model file: every tensor of the file
+/// (initializers and Constant nodes, subgraphs included), by name, as f32 values (integers converted). Port of
+/// onnx.rs: ModelProto.graph (7); GraphProto.node (1), .initializer (5); NodeProto.output (2), .op_type (4),
+/// .attribute (5); AttributeProto.t (5), .g (6); TensorProto.dims (1), .data_type (2), .float_data (4),
+/// .int32_data (5), .int64_data (7), .name (8), .raw_data (9).
+namespace dam.onnx
+
+pub struct BadOnnx {
+    what: str
+}
+
+priv fn bad(move what: str) -> BadOnnx {
+    BadOnnx { what }
+}
+
+/// One field of a message: its number and wire type, the value of a varint or fixed32, the bytes [lo, hi) of a
+/// length-delimited one.
+@derive(Copy)
+priv struct Field {
+    num: u64
+    wire: u64
+    v: u64
+    lo: u64
+    hi: u64
+}
+
+@overflow(wrap)
+priv fn varint(b: [u8], mut at: u64, end: u64) -> u64 fails { BadOnnx } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if at >= end {
+            fail bad("ONNX model: truncated")
+        }
+        let c = b[at].to_u64()
+        at += 1
+        v = v | ((c & 0x7f) << shift)
+        if c & 0x80 == 0 {
+            return v
+        }
+        shift += 7
+    }
+    fail bad("ONNX model: bad varint")
+}
+
+/// The field at `at` (before `end`); `at` moves past it.
+priv fn field(b: [u8], mut at: u64, end: u64) -> Field fails { BadOnnx } {
+    let key = varint(b, mut at, end)?
+    let f = Field { num: key >> 3, wire: key & 7, v: 0, lo: 0, hi: 0 }
+    if f.wire == 0 {
+        f.v = varint(b, mut at, end)?
+    } else if f.wire == 1 {
+        if at + 8 > end {
+            fail bad("ONNX model: truncated")
+        }
+        at += 8
+    } else if f.wire == 2 {
+        let n = varint(b, mut at, end)?
+        if n > end - at {
+            fail bad("ONNX model: truncated")
+        }
+        f.lo = at
+        f.hi = at + n
+        at += n
+    } else if f.wire == 5 {
+        if at + 4 > end {
+            fail bad("ONNX model: truncated")
+        }
+        f.v = dam.tzf.u32_at(b, at).to_u64()
+        at += 4
+    } else {
+        fail bad("ONNX model: unsupported field type")
+    }
+    f
+}
+
+priv fn need_bytes(f: Field) fails { BadOnnx } {
+    if f.wire != 2 {
+        fail bad("ONNX model: unexpected field type")
+    }
+}
+
+priv fn text(b: [u8], f: Field) -> str fails { BadOnnx } {
+    need_bytes(f)?
+    std.text.from_utf8_slice(b[f.lo..f.hi]) catch {
+        std.Malformed { .. } => fail bad("ONNX model: bad name"),
+    }
+}
+
+/// A repeated integer field (packed or one value) onto `out`.
+priv fn ints(b: [u8], f: Field, mut out: Vec<i64>) fails { BadOnnx } {
+    if f.wire == 0 {
+        out.push(f.v.to_i64())
+    } else if f.wire == 2 {
+        let p = f.lo
+        while p < f.hi {
+            out.push(varint(b, mut p, f.hi)?.to_i64())
+        }
+    } else {
+        fail bad("ONNX model: unexpected field type")
+    }
+}
+
+/// A repeated float field (packed or one value) onto `out`.
+priv fn floats(b: [u8], f: Field, mut out: Vec<f32>) fails { BadOnnx } {
+    if f.wire == 5 {
+        out.push(std.f32.from_bits(f.v.to_u32()))
+    } else if f.wire == 2 {
+        let p = f.lo
+        while p + 4 <= f.hi {
+            out.push(std.f32.from_bits(dam.tzf.u32_at(b, p)))
+            p += 4
+        }
+    } else {
+        fail bad("ONNX model: unexpected field type")
+    }
+}
+
+/// A TensorProto: (name, values as f32).
+priv fn tensor(b: [u8], lo: u64, hi: u64) -> (str, Vec<f32>) fails { BadOnnx } {
+    let dims: Vec<i64> = []
+    let ty: u64 = 0
+    let name = ""
+    let raw_lo: u64 = 0
+    let raw_hi: u64 = 0
+    let fl: Vec<f32> = []
+    let i32s: Vec<i64> = []
+    let i64s: Vec<i64> = []
+    let at = lo
+    while at < hi {
+        let f = field(b, mut at, hi)?
+        if f.num == 1 {
+            ints(b, f, mut dims)?
+        } else if f.num == 2 {
+            if f.wire != 0 {
+                fail bad("ONNX model: unexpected field type")
+            }
+            ty = f.v
+        } else if f.num == 4 {
+            floats(b, f, mut fl)?
+        } else if f.num == 5 {
+            ints(b, f, mut i32s)?
+        } else if f.num == 7 {
+            ints(b, f, mut i64s)?
+        } else if f.num == 8 {
+            name = text(b, f)?
+        } else if f.num == 9 {
+            need_bytes(f)?
+            raw_lo = f.lo
+            raw_hi = f.hi
+        }
+    }
+    let n: u64 = 1
+    for d in dims {
+        if d < 0 {
+            fail bad("ONNX model: negative tensor size")
+        }
+        let du = d.to_u64()
+        if du != 0 && n > std.u64.MAX / du {
+            fail bad("ONNX model: tensor too large")
+        }
+        n = n * du
+    }
+    let raw = raw_hi > raw_lo
+    let out: Vec<f32> = []
+    let known = true
+    if ty == 1 {
+        if raw {
+            let p = raw_lo
+            while p + 4 <= raw_hi {
+                out.push(std.f32.from_bits(dam.tzf.u32_at(b, p)))
+                p += 4
+            }
+        } else {
+            out = fl
+        }
+    } else if ty == 2 || ty == 3 {
+        if raw {
+            for p in raw_lo..raw_hi {
+                let v = b[p]
+                out.push(if ty == 2 { v.to_f32() } else { v.to_i8().to_f32() })
+            }
+        } else {
+            for v in i32s {
+                out.push(if ty == 2 { v.to_u8().to_f32() } else { v.to_i8().to_f32() })
+            }
+        }
+    } else if ty == 6 {
+        if raw {
+            let p = raw_lo
+            while p + 4 <= raw_hi {
+                out.push(dam.tzf.u32_at(b, p).to_i32().to_f32())
+                p += 4
+            }
+        } else {
+            for v in i32s {
+                out.push(v.to_i32().to_f32())
+            }
+        }
+    } else if ty == 7 {
+        if raw {
+            let p = raw_lo
+            while p + 8 <= raw_hi {
+                let v = dam.tzf.u32_at(b, p).to_u64() | (dam.tzf.u32_at(b, p + 4).to_u64() << 32)
+                out.push(v.to_i64().to_f32())
+                p += 8
+            }
+        } else {
+            for v in i64s {
+                out.push(v.to_f32())
+            }
+        }
+    } else {
+        // other types (bool, strings) are never weights here
+        known = false
+    }
+    if out.len() != n && !(ty == 9 || ty == 8 || ty == 0) && (known || n != 0) {
+        fail bad("ONNX model: tensor size does not match its shape")
+    }
+    (name, out)
+}
+
+/// NodeProto: a Constant's value, and the tensors of subgraphs (If branches).
+priv fn node(b: [u8], lo: u64, hi: u64, depth: u64, mut out: Map<str, Vec<f32>>) fails { BadOnnx } {
+    let op = ""
+    let output: Option<str> = .None
+    let value: Option<Vec<f32>> = .None
+    let at = lo
+    while at < hi {
+        let f = field(b, mut at, hi)?
+        if f.num == 2 && output.is_none() {
+            output = .Some(text(b, f)?)
+        } else if f.num == 4 {
+            op = text(b, f)?
+        } else if f.num == 5 {
+            need_bytes(f)?
+            let p = f.lo
+            while p < f.hi {
+                let g = field(b, mut p, f.hi)?
+                if g.num == 5 {
+                    need_bytes(g)?
+                    let (_, v) = tensor(b, g.lo, g.hi)?
+                    value = .Some(v)
+                } else if g.num == 6 {
+                    need_bytes(g)?
+                    graph(b, g.lo, g.hi, depth + 1, mut out)?
+                }
+            }
+        }
+    }
+    if op == "Constant" {
+        if output is .Some(o) {
+            if value is .Some(v) {
+                out.insert(o, v)
+            }
+        }
+    }
+}
+
+/// GraphProto: its nodes and initializers. `depth`: how deep in subgraphs (bounded).
+priv fn graph(b: [u8], lo: u64, hi: u64, depth: u64, mut out: Map<str, Vec<f32>>) fails { BadOnnx } {
+    if depth > 8 {
+        fail bad("ONNX model: subgraphs nested too deep")
+    }
+    let at = lo
+    while at < hi {
+        let f = field(b, mut at, hi)?
+        if f.num == 1 {
+            need_bytes(f)?
+            node(b, f.lo, f.hi, depth, mut out)?
+        } else if f.num == 5 {
+            need_bytes(f)?
+            let (name, v) = tensor(b, f.lo, f.hi)?
+            out.insert(name, v)
+        }
+    }
+}
+
+/// Every tensor of an ONNX model file, by name.
+pub fn tensors(b: [u8]) -> Map<str, Vec<f32>> fails { BadOnnx } {
+    let out: Map<str, Vec<f32>> = Map.new()
+    let found = false
+    let at: u64 = 0
+    let end = b.len()
+    while at < end {
+        let f = field(b, mut at, end)?
+        if f.num == 7 {
+            need_bytes(f)?
+            graph(b, f.lo, f.hi, 0, mut out)?
+            found = true
+        }
+    }
+    if !found {
+        fail bad("not an ONNX model")
+    }
+    out
+}

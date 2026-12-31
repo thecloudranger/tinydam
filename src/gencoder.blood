@@ -738,6 +738,28 @@ pub fn GEncoder.encode(e: GEncoder, mut r: Run, feats: dam.gpu.Buf, nb: u64, t: 
     (ep, enc, te)
 }
 
+/// Positional encodings kept between passes: pieces of many lengths (file mode) would otherwise keep one per length.
+const PE_KEEP: u64 = 48
+
+/// Drop the positional encodings past the newest PE_KEEP (only between passes: the GPU must not be reading them).
+pub fn Run.trim_pe(mut r: Run) needs { dam.gpu.Metal } {
+    if r.pe_t.len() <= PE_KEEP {
+        return
+    }
+    let drop = r.pe_t.len() - PE_KEEP
+    for i in 0..drop {
+        r.pe[i].release()
+    }
+    let nt: Vec<u64> = []
+    let nb: Vec<dam.gpu.Buf> = []
+    for i in drop..r.pe_t.len() {
+        nt.push(r.pe_t[i])
+        nb.push(r.pe[i])
+    }
+    r.pe_t = nt
+    r.pe = nb
+}
+
 /// Give back a buffer `encode` returned, once read.
 pub fn Run.done(mut r: Run, b: dam.gpu.Buf) {
     give(mut r, b)

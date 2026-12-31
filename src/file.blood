@@ -1,0 +1,221 @@
+/// A finished recording cut into pieces at pauses, as TinyASR's file mode does it (port of file.rs
+/// `Transcription::next_here` for a recording heard whole, with session.rs `compress`). Each piece runs from the end
+/// of the last one to the end of the sentence: 3 s of silence (the model has no end-of-turn head), at most 20 s from
+/// its first speech. A piece cut at 20 s keeps its words up to the last . ? ! (1 s of left context for the rest),
+/// else up to its longest pause (4 s of left context), and the rest is decoded again with the next piece.
+///
+/// The pieces depend on the words of the pieces before them, so they are decoded one after another; this module
+/// holds the cheap parts (where a piece runs, what audio it decodes, what it keeps), dam.asr the decoding.
+namespace dam.file
+
+pub const FR: u64 = 640
+pub const SR: u64 = 16000
+/// Frames of silence that end a sentence (file.rs `LONG`).
+const LONG: u64 = 75
+/// The longest piece from its first speech, in frames (session.rs `CAP`: 20 s).
+const CAP: u64 = 500
+/// Silence after the audio of a full pass (session.rs `TAIL`).
+const TAIL: u64 = 12800
+
+/// Where a piece runs, from the speech flags (frames): its audio [a, b) (`open0` minus the left context), and how it
+/// ended: a sentence end (3 s of silence), cut at 20 s with more audio after it (`full`), or the end of the audio
+/// inside a sentence (`last`).
+@derive(Copy)
+pub struct Plan {
+    open0: u64
+    ctx: u64
+    a: u64
+    b: u64
+    end: bool
+    full: bool
+    last: bool
+}
+
+/// The next piece from frame `open0` with `ctx` frames of left context; none when no speech is left.
+pub fn plan(vf: [bool], open0: u64, ctx: u64) -> Option<Plan> {
+    let n = vf.len()
+    let first = open0
+    while first < n && !vf[first] {
+        first += 1
+    }
+    if first >= n {
+        return .None
+    }
+    let cap_end = first + CAP
+    let b = first
+    let quiet: u64 = 0
+    while b < n && b < cap_end && quiet < LONG {
+        quiet = if vf[b] { 0 } else { quiet + 1 }
+        b += 1
+    }
+    let end = quiet >= LONG
+    let full = !end && b >= cap_end && b < n
+    let last = !end && b >= n
+    let a = if open0 > ctx { open0 - ctx } else { 0 }
+    .Some(Plan { open0, ctx, a, b, end, full, last })
+}
+
+/// The frames [a, b) a full pass hears (session.rs `compress`): silence before the first speech cut to 1 s, pauses
+/// over 1.6 s to 0.8 + 0.8 s, and 0.8 s of silence after. The original frame of each kept frame.
+pub fn kept(vf: [bool], a: u64, b: u64) -> Vec<u64> {
+    let n = b - a
+    let first = n
+    for i in 0..n {
+        if vf[a + i] {
+            first = i
+            break
+        }
+    }
+    let keep: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if vf[a + i] {
+            keep.push(a + i)
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !vf[a + j] {
+            j += 1
+        }
+        let lead = i < first
+        for k in i..j {
+            let ok = if lead { j - k <= 25 } else { j - i <= 40 || k - i < 20 || j - k <= 20 }
+            if ok || (j == n && k - i < 20) {
+                keep.push(a + k)
+            }
+        }
+        i = j
+    }
+    keep
+}
+
+/// The audio of the kept frames, then the tail of silence.
+pub fn audio_of(audio: [f32], map: [u64]) -> Vec<f32> {
+    let x: Vec<f32> = Vec.filled(map.len() * FR + TAIL, 0.0f32)
+    for q in 0..map.len() {
+        let s = map[q] * FR
+        let o = q * FR
+        for i in 0..FR {
+            x[o + i] = audio[s + i]
+        }
+    }
+    x
+}
+
+/// Tokens of the compressed audio back on the recording's frames.
+pub fn remap(toks: [dam.decoder.Token], map: [u64]) -> Vec<dam.decoder.Token> {
+    let out: Vec<dam.decoder.Token> = []
+    if map.is_empty() {
+        return out
+    }
+    for t in toks {
+        out.push(dam.decoder.Token { id: t.id, frame: map[std.num.min(t.frame, map.len() - 1)] })
+    }
+    out
+}
+
+/// A word out: text, start and end (s).
+pub struct Word {
+    text: str
+    start: f32
+    end: f32
+}
+
+/// Where the cutting is between pieces.
+pub struct State {
+    open0: u64
+    ctx: u64
+    /// the last piece ended a sentence (the next one starts with a capital)
+    ended: bool
+    /// end of the last word given out (s)
+    last_end: f64
+}
+
+pub fn State.new() -> State {
+    State { open0: 0, ctx: 0, ended: true, last_end: 0.0 }
+}
+
+/// Frame halfway between word j and j + 1 (file.rs `cut`).
+priv fn cut(ws: [dam.text.W], j: u64) -> u64 {
+    ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5).to_u64()
+}
+
+/// The piece's words (tokens on the recording's frames) given out, and the state moved on to the next piece
+/// (file.rs, after the decoding). Empty when the piece keeps no words (the cutting goes on from `st`).
+pub fn finish(mut st: State, p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.text.Lang, vf: [bool]) -> Vec<Word> {
+    // the left context's own words are dropped
+    let o0 = (p.open0 * FR).to_f64() / SR.to_f64() - 0.02
+    let ws = dam.text.timed_words(pieces, toks, 0.0)
+    ws.retain { w => w.t >= o0 }
+    let keep = ws.len()
+    let next = p.b
+    let ctx: u64 = 0
+    if !p.full || ws.len() < 2 {
+        // a sentence end or the end of the audio (without the end-of-turn head, the end of the audio inside a
+        // sentence keeps the text as it is)
+        if p.end && !ws.is_empty() {
+            let l = ws.len() - 1
+            ws[l].w = dam.text.close(ws[l].w, li)
+        }
+    } else {
+        let j = ws.len() - 1
+        let found = false
+        while j > 0 {
+            j -= 1
+            if dam.text.is_end(ws[j].w, li) {
+                found = true
+                break
+            }
+        }
+        if found {
+            keep = j + 1
+            next = cut(ws, j)
+            ctx = SR / FR
+        } else {
+            let jj = dam.text.longest_pause(ws) ?? (ws.len() - 2)
+            keep = jj + 1
+            next = cut(ws, jj)
+            ctx = 4 * SR / FR
+        }
+    }
+    next = std.num.max(next, p.open0 + 1)
+    ws.truncate(keep)
+    st.open0 = next
+    st.ctx = ctx
+    if ws.is_empty() {
+        return []
+    }
+    let ended = dam.text.is_end(ws[ws.len() - 1].w, li)
+    if st.ended {
+        ws[0].w = dam.text.cap(ws[0].w)
+    }
+    let bw = dam.text.balance_words(move ws)
+    let sp = dam.text.spans(bw, st.last_end, vf, 0)
+    if !sp.is_empty() {
+        let (_, e) = sp[sp.len() - 1]
+        st.last_end = e.to_f64()
+    }
+    st.ended = ended
+    let out: Vec<Word> = []
+    for i in 0..bw.len() {
+        let (s, e) = sp[i]
+        out.push(Word { text: dam.text.show_quotes(bw[i].w, li), start: s, end: e })
+    }
+    out
+}
+
+test "compressed frames" {
+    // 30 frames of silence, 2 of speech, 50 of silence, 1 of speech
+    let vf: Vec<bool> = []
+    for i in 0..83 {
+        vf.push(i == 30 || i == 31 || i == 82)
+    }
+    let k = kept(vf, 0, 83)
+    // leading silence cut to 25 frames, the 50-frame pause to 20 + 20
+    assert k.len() == 25 + 2 + 40 + 1
+    assert k[0] == 5
+    assert k[27] == 32 && k[46] == 51 && k[47] == 62
+    let p = plan(vf, 0, 0) ?? Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+    assert p.b == 83 && p.last && !p.end
+}

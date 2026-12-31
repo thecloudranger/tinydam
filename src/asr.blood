@@ -14,10 +14,37 @@ pub struct Model {
     decoder: dam.decoder.Decoder
     pieces: Vec<str>
     langs: Vec<dam.text.Lang>
+    /// speech from a VAD probability over `vad_on` until one at or under `vad_off` (model.rs `vad_thresholds`)
+    vad_on: f32
+    vad_off: f32
 }
 
 pub struct BadLang {
     what: str
+}
+
+priv fn prob(z: dam.tzf.Tzf, k: str) -> Option<f32> fails { dam.tzf.BadModel } {
+    let .Some(s) = z.text_of(k) else {
+        return .None
+    }
+    let v = std.num.parse_f64(s.trim()) catch {
+        std.Malformed { .. } => fail dam.tzf.BadModel { what: "model file: bad setting $k" },
+    }
+    if !(v >= 0.0 && v <= 1.0) {
+        fail dam.tzf.BadModel { what: "model file: bad setting $k" }
+    }
+    .Some(v.to_f32())
+}
+
+/// The VAD thresholds of a model file (TZF7 "vad_on" / "vad_off"; else 0.5 / 0.35).
+priv fn vad_thresholds(z: dam.tzf.Tzf) -> (f32, f32) fails { dam.tzf.BadModel } {
+    let on_set = prob(z, "vad_on")?
+    let on = on_set ?? 0.5f32
+    let off = prob(z, "vad_off")? ?? (if on_set.is_some() { on * 0.7f32 } else { 0.35f32 })
+    if off > on {
+        fail dam.tzf.BadModel { what: "model file: bad setting vad_off" }
+    }
+    (on, off)
 }
 
 priv fn parse(move bytes: Vec<u8>) -> dam.tzf.Tzf fails { dam.tzf.BadModel } {
@@ -34,7 +61,8 @@ pub fn load(move bytes: Vec<u8>) -> Model fails { dam.tzf.BadModel } {
     let encoder = dam.encoder.load(z)?
     let decoder = dam.decoder.load(z)?
     let langs = dam.text.langs(z)?
-    Model { cpu: [encoder], gpu: [], decoder, pieces: z.pieces.clone(), langs }
+    let (vad_on, vad_off) = vad_thresholds(z)?
+    Model { cpu: [encoder], gpu: [], decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off }
 }
 
 /// The model with its encoder on the GPU.
@@ -43,7 +71,8 @@ pub fn load_gpu(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { da
     let encoder = dam.gencoder.load(z)?
     let decoder = dam.decoder.load(z)?
     let langs = dam.text.langs(z)?
-    Model { cpu: [], gpu: [encoder], decoder, pieces: z.pieces.clone(), langs }
+    let (vad_on, vad_off) = vad_thresholds(z)?
+    Model { cpu: [], gpu: [encoder], decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -141,10 +170,12 @@ pub struct Times {
     decode: u64
     gpu: f64
     batches: u64
+    vad: u64
+    pieces: u64
 }
 
 pub fn Times.new() -> Times {
-    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0 }
+    Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0, vad: 0, pieces: 0 }
 }
 
 /// Fbank features of pieces a..b (each `len` samples, t frames) into buffer `fe`, in parallel.
@@ -299,4 +330,102 @@ pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64
         }
     }
     (mx, diff, want.len())
+}
+
+// ------------------------------------------------------------------------------------------- file mode
+
+/// Fbank features (t x 80) of `x`, blocks of frames on the pool.
+priv fn features_par(x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm, std.tasks.Tasks } {
+    let fb = dam.fbank.Fbank.new()
+    let bs: Vec<u64> = []
+    let i: u64 = 0
+    while i < t {
+        bs.push(i)
+        i += 256
+    }
+    let fs = std.tasks.par_map(bs, { b => fb.frames_at(x, b, std.num.min(b + 256, t)) })
+    let out: Vec<f32> = Vec.with_capacity(t * dam.fbank.BINS)
+    for f in fs {
+        for v in f {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Tokens of one piece's audio with the encoder on the GPU: none for under 16 feature frames.
+priv fn Model.gpu_tokens(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let t = dam.fbank.num_frames(x.len())
+    if t < 16 || m.gpu.is_empty() {
+        return []
+    }
+    let e = m.gpu[0]
+    let s0 = std.perf.now_ns()
+    let feats = features_par(x, t)
+    let fb = r.take(t * dam.fbank.BINS)
+    fb.put(0, feats)
+    let s1 = std.perf.now_ns()
+    let (ep, enc, te) = e.encode(mut r, fb, 1, t, lang)
+    dam.gpu.Metal.commit()
+    tm.gpu = tm.gpu + dam.gpu.Metal.wait()
+    let s2 = std.perf.now_ns()
+    let jd = e.joiner_dim()
+    let epv = ep.get(0, te * jd)
+    r.done(ep)
+    r.done(enc)
+    r.done(fb)
+    r.trim_pe()
+    let s3 = std.perf.now_ns()
+    let toks = m.decoder.greedy_ep(epv, te, lang)
+    let s4 = std.perf.now_ns()
+    tm.fbank += s1 - s0
+    tm.encode_wait += s2 - s1
+    tm.readback += s3 - s2
+    tm.decode += s4 - s3
+    tm.batches += 1
+    toks
+}
+
+/// The words of a recording in TinyASR's file mode (dam.file): Silero VAD flags, pieces cut at pauses, each one
+/// decoded in turn (the encoder on the GPU unless `gpu` is false).
+pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let s0 = std.perf.now_ns()
+    let vf = vad.flags(audio, m.vad_on, m.vad_off)
+    tm.vad += std.perf.now_ns() - s0
+    // whole 40 ms frames, the last one zero-padded (file.rs `finish`)
+    let nf = vf.len()
+    let x: Vec<f32> = Vec.filled(nf * dam.file.FR, 0.0f32)
+    for i in 0..audio.len() {
+        x[i] = audio[i]
+    }
+    let r = dam.gencoder.Run.new(dam.gencoder.kernels())
+    r.mma = opts.mma
+    r.direct = opts.direct
+    let li = m.langs[lang]
+    let st = dam.file.State.new()
+    let out: Vec<dam.file.Word> = []
+    while true {
+        let .Some(p) = dam.file.plan(vf, st.open0, st.ctx) else {
+            break
+        }
+        let map = dam.file.kept(vf, p.a, p.b)
+        let xa = dam.file.audio_of(x, map)
+        let toks = if gpu { m.gpu_tokens(mut r, xa, lang, mut tm) } else { m.piece_tokens(xa, lang) }
+        let ws = dam.file.finish(mut st, p, dam.file.remap(toks, map), m.pieces, li, vf)
+        for w in move ws {
+            out.push(w)
+        }
+        tm.pieces += 1
+    }
+    r.close()
+    out
+}
+
+/// The text of words: joined with spaces.
+pub fn words_text(ws: [dam.file.Word]) -> str {
+    let all: Vec<str> = []
+    for w in ws {
+        all.push(w.text.clone())
+    }
+    std.text.join(all, " ")
 }

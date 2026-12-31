@@ -190,6 +190,15 @@ priv fn frame(fb: Fbank, x: [f32], i: u64, mut out: [f32], o: u64) needs { dam.n
     }
 }
 
+/// Frames lo..hi of `x` ((hi - lo) x 80).
+pub fn Fbank.frames_at(fb: Fbank, x: [f32], lo: u64, hi: u64) -> Vec<f32> needs { dam.num.Libm } {
+    let out: Vec<f32> = Vec.filled((hi - lo) * BINS, 0.0f32)
+    for i in lo..hi {
+        frame(fb, x, i, mut out, (i - lo) * BINS)
+    }
+    out
+}
+
 /// Frames 0..t of `x` (t x 80).
 pub fn Fbank.frames(fb: Fbank, x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm } {
     let out: Vec<f32> = Vec.filled(t * BINS, 0.0f32)

@@ -1,0 +1,275 @@
+/// Silero VAD v5 / v6 (the 16 kHz branch of silero_vad.onnx): the speech probability of each 512-sample chunk.
+/// Port of vad.rs: STFT as a product with the forward basis (256-sample window, hop 128) -> magnitude -> 4
+/// convolutions (k = 3) with ReLU -> LSTM cell (128) -> ReLU -> linear -> sigmoid; the model sees the 64 samples
+/// before each chunk. Everything up to the LSTM's input product depends on the audio alone, so for a whole recording
+/// it runs in blocks of chunks on the thread pool; only the LSTM steps run in order (`Vad.flags`). The products are
+/// the same FMA chains as kernels.rs `gemm` for any number of rows, so the probabilities are the same bits either way.
+namespace dam.vad
+
+pub const CHUNK: u64 = 512
+/// Samples of the chunk before that the model sees.
+const CTX: u64 = 64
+const H: u64 = 128
+/// Chunks per task of the front end.
+const BLOCK: u64 = 256
+/// Chunks whose front end is computed before their LSTM steps run (bounds the memory: 8 MiB of gate inputs).
+const SPAN: u64 = 4096
+/// Samples per 40 ms frame: the unit of the speech flags.
+pub const FR: u64 = 640
+
+pub struct Vad {
+    /// 258 x 256: rows 0..129 real, 129..258 imaginary
+    basis: dam.linear.Linear
+    convs: Vec<dam.linear.Linear>
+    strides: Vec<u64>
+    /// input product, with b_ih + b_hh
+    w_ih: dam.linear.Linear
+    w_hh: dam.linear.Linear
+    out_w: Vec<f32>
+    out_b: f32
+}
+
+/// The running state of one audio stream.
+pub struct VadState {
+    h: Vec<f32>
+    c: Vec<f32>
+    ctx: Vec<f32>
+}
+
+pub fn VadState.new() -> VadState {
+    VadState { h: Vec.filled(H, 0.0f32), c: Vec.filled(H, 0.0f32), ctx: Vec.filled(CTX, 0.0f32) }
+}
+
+priv fn weight(ts: Map<str, Vec<f32>>, pfx: str, name: str, n: u64) -> Vec<f32> fails { dam.onnx.BadOnnx } {
+    let .Some(v) = ts.get_view("$pfx$name") else {
+        fail dam.onnx.BadOnnx { what: "silero_vad.onnx: weights not found (Silero VAD v5 or v6 expected)" }
+    }
+    if v.len() != n {
+        fail dam.onnx.BadOnnx { what: "silero_vad.onnx: a weight has an unexpected size (Silero VAD v5 or v6 expected)" }
+    }
+    v.to_owned()
+}
+
+/// The model from the bytes of silero_vad.onnx (vad.rs `Vad::from_onnx`).
+pub fn load(b: [u8]) -> Vad fails { dam.onnx.BadOnnx } {
+    let ts = dam.onnx.tensors(b)?
+    // weights of the 16 kHz branch: v6 prefixes them with "16k/", v5 with "If_0_then_branch__Inline_0__"
+    let pfx = if ts.contains("16k/stft.forward_basis_buffer") { "16k/" } else { "If_0_then_branch__Inline_0__" }
+    let basis = dam.linear.Linear.from_rows(weight(ts, pfx, "stft.forward_basis_buffer", 258 * 256)?, 258, 256, [])
+    let cins: Vec<u64> = [129, 128, 64, 64]
+    let couts: Vec<u64> = [128, 64, 64, 128]
+    let strides: Vec<u64> = [1, 2, 2, 1]
+    let convs: Vec<dam.linear.Linear> = []
+    for i in 0..4 {
+        let w = weight(ts, pfx, "encoder.${i}.reparam_conv.weight", couts[i] * cins[i] * 3)?
+        let bias = weight(ts, pfx, "encoder.${i}.reparam_conv.bias", couts[i])?
+        convs.push(dam.linear.Linear.from_rows(w, couts[i], cins[i] * 3, bias))
+    }
+    let bi = weight(ts, pfx, "decoder.rnn.bias_ih", 4 * H)?
+    let bh = weight(ts, pfx, "decoder.rnn.bias_hh", 4 * H)?
+    let bsum: Vec<f32> = []
+    for i in 0..4 * H {
+        bsum.push(bi[i] + bh[i])
+    }
+    let w_ih = dam.linear.Linear.from_rows(weight(ts, pfx, "decoder.rnn.weight_ih", 4 * H * H)?, 4 * H, H, bsum)
+    let w_hh = dam.linear.Linear.from_rows(weight(ts, pfx, "decoder.rnn.weight_hh", 4 * H * H)?, 4 * H, H, [])
+    let out_w = weight(ts, pfx, "decoder.decoder.2.weight", H)?
+    let ob = weight(ts, pfx, "decoder.decoder.2.bias", 1)?
+    Vad { basis, convs, strides, w_ih, w_hh, out_w, out_b: ob[0] }
+}
+
+priv fn relu(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = if v > 0.0f32 { v } else { 0.0f32 }
+    }
+}
+
+/// Rows of [channel][tap] for a k = 3, pad = 1 convolution over each chunk's time-major input (frames x ch): `nc`
+/// chunks of `frames` rows each, `out_frames` output rows each (vad.rs `im2col`, per chunk).
+priv fn im2col(x: [f32], nc: u64, frames: u64, ch: u64, out_frames: u64, stride: u64) -> Vec<f32> {
+    let col: Vec<f32> = Vec.filled(nc * out_frames * ch * 3, 0.0f32)
+    for q in 0..nc {
+        for t in 0..out_frames {
+            let ro = (q * out_frames + t) * ch * 3
+            for j in 0..3 {
+                let src = (t * stride + j).to_i64() - 1
+                if src >= 0 && src.to_u64() < frames {
+                    let so = (q * frames + src.to_u64()) * ch
+                    for i in 0..ch {
+                        col[ro + i * 3 + j] = x[so + i]
+                    }
+                }
+            }
+        }
+    }
+    col
+}
+
+/// The LSTM's input product (nc x 512, with both biases) of chunks: `xs` holds each chunk's 64 samples of context
+/// then its 512 samples (nc x 576).
+priv fn front(v: Vad, xs: [f32], nc: u64) -> Vec<f32> {
+    // context + chunk, reflect-padded by 64 on the right; STFT frames: 4 per chunk
+    let n = CTX + CHUNK
+    let t: u64 = 4
+    let frames: Vec<f32> = Vec.filled(nc * t * 256, 0.0f32)
+    let a: Vec<f32> = Vec.filled(n + 64, 0.0f32)
+    for q in 0..nc {
+        for i in 0..n {
+            a[i] = xs[q * n + i]
+        }
+        for i in 0..64 {
+            a[n + i] = a[n - 2 - i]
+        }
+        for f in 0..t {
+            let o = (q * t + f) * 256
+            for i in 0..256 {
+                frames[o + i] = a[f * 128 + i]
+            }
+        }
+    }
+    let spec = v.basis.apply(frames, nc * t)
+    let h: Vec<f32> = Vec.filled(nc * t * 129, 0.0f32)
+    for r in 0..nc * t {
+        for k in 0..129 {
+            let re = spec[r * 258 + k]
+            let im = spec[r * 258 + 129 + k]
+            h[r * 129 + k] = std.f32.sqrt(re * re + im * im)
+        }
+    }
+    let fr = t
+    let ch: u64 = 129
+    for i in 0..v.convs.len() {
+        let c = v.convs[i]
+        let st = v.strides[i]
+        let out_t = (fr - 1) / st + 1
+        let col = im2col(h, nc, fr, ch, out_t, st)
+        h = c.apply(col, nc * out_t)
+        relu(mut h)
+        fr = out_t
+        ch = c.n
+    }
+    // one frame of 128 per chunk
+    v.w_ih.apply(h, nc)
+}
+
+/// One LSTM step (gates i, f, g, o) from its input product `gi` (at gi[o..]), then the probability.
+priv fn step(v: Vad, mut st: VadState, gi: [f32], o: u64) -> f32 {
+    let gh = v.w_hh.apply(st.h, 1)
+    for j in 0..H {
+        let i = dam.num.sigmoid(gi[o + j] + gh[j])
+        let f = dam.num.sigmoid(gi[o + H + j] + gh[H + j])
+        let c = dam.num.tanh(gi[o + 2 * H + j] + gh[2 * H + j])
+        let og = dam.num.sigmoid(gi[o + 3 * H + j] + gh[3 * H + j])
+        st.c[j] = f * st.c[j] + i * c
+        st.h[j] = og * dam.num.tanh(st.c[j])
+    }
+    let z = -0.0f32
+    for j in 0..H {
+        let hv = st.h[j]
+        z = z + (if hv > 0.0f32 { hv } else { 0.0f32 }) * v.out_w[j]
+    }
+    dam.num.sigmoid(z + v.out_b)
+}
+
+/// Speech probability of the next 512 samples `x` (vad.rs `Vad::chunk`).
+pub fn Vad.chunk(v: Vad, mut st: VadState, x: [f32]) -> f32 {
+    let xs: Vec<f32> = Vec.filled(CTX + CHUNK, 0.0f32)
+    for i in 0..CTX {
+        xs[i] = st.ctx[i]
+    }
+    for i in 0..CHUNK {
+        xs[CTX + i] = x[i]
+    }
+    for i in 0..CTX {
+        st.ctx[i] = x[CHUNK - CTX + i]
+    }
+    let gi = front(v, xs, 1)
+    step(v, mut st, gi, 0)
+}
+
+/// Context + samples of chunks c0..c1 of `audio` (nc x 576; zeros before the start).
+priv fn chunk_inputs(audio: [f32], c0: u64, c1: u64) -> Vec<f32> {
+    let n = CTX + CHUNK
+    let xs: Vec<f32> = Vec.filled((c1 - c0) * n, 0.0f32)
+    for c in c0..c1 {
+        let o = (c - c0) * n
+        let s0 = c * CHUNK
+        for i in 0..n {
+            if s0 + i >= CTX {
+                xs[o + i] = audio[s0 + i - CTX]
+            }
+        }
+    }
+    xs
+}
+
+/// The LSTM input products of chunks c0..c1, computed in blocks on the pool.
+priv fn fronts(v: Vad, audio: [f32], c0: u64, c1: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+    let bs: Vec<u64> = []
+    let c = c0
+    while c < c1 {
+        bs.push(c)
+        c += BLOCK
+    }
+    std.tasks.par_map(bs, { b => front(v, chunk_inputs(audio, b, std.num.min(b + BLOCK, c1)), std.num.min(b + BLOCK, c1) - b) })
+}
+
+/// The probability of every whole chunk of `audio`, in order from a fresh state.
+pub fn Vad.probs(v: Vad, audio: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nch = audio.len() / CHUNK
+    let st = VadState.new()
+    let out: Vec<f32> = []
+    let c0: u64 = 0
+    while c0 < nch {
+        let c1 = std.num.min(c0 + SPAN, nch)
+        let gs = fronts(v, audio, c0, c1)
+        for g in gs {
+            let nc = g.len() / (4 * H)
+            for q in 0..nc {
+                out.push(step(v, mut st, g, q * 4 * H))
+            }
+        }
+        c0 = c1
+    }
+    out
+}
+
+/// The speech flag of every 40 ms frame of `audio` (whole frames, the last one zero-padded), as TinyASR's file mode
+/// hears them (file.rs `heard_to`): speech from p > on until p <= off; a frame's flag is the state after the last
+/// chunk that ends inside it or before it.
+pub fn Vad.flags(v: Vad, audio: [f32], on: f32, off: f32) -> Vec<bool> needs { std.tasks.Tasks } {
+    let nf = (audio.len() + FR - 1) / FR
+    let padded = nf * FR
+    let nch = padded / CHUNK
+    let x: Vec<f32> = Vec.filled(padded, 0.0f32)
+    for i in 0..audio.len() {
+        x[i] = audio[i]
+    }
+    let st = VadState.new()
+    let flags: Vec<bool> = Vec.with_capacity(nf)
+    let inside = false
+    let done: u64 = 0
+    let c0: u64 = 0
+    while c0 < nch {
+        let c1 = std.num.min(c0 + SPAN, nch)
+        let gs = fronts(v, x, c0, c1)
+        for g in gs {
+            let nc = g.len() / (4 * H)
+            for q in 0..nc {
+                let p = step(v, mut st, g, q * 4 * H)
+                inside = p > on || (inside && p > off)
+                done += 1
+                // every frame that ends before the next chunk does gets this state
+                while flags.len() < nf && (done + 1) * CHUNK > (flags.len() + 1) * FR && done * CHUNK <= (flags.len() + 1) * FR {
+                    flags.push(inside)
+                }
+            }
+        }
+        c0 = c1
+    }
+    while flags.len() < nf {
+        flags.push(inside)
+    }
+    flags
+}
