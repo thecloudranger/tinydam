@@ -1,0 +1,23 @@
+/// The microphone (src/audio/mic.m): 16 kHz mono f32 from the default input, through a ring buffer.
+namespace dam.mic
+
+pub shareable extern service Mic {
+    /// 0 when capture runs; else the microphone is missing or not allowed
+    fn start() -> i32 = "dam_mic_start"
+    /// samples taken into x (at most n); 0 when none are there yet, below 0 once capture has stopped
+    fn read(@ptr mut x: [f32], n: u64) -> i64 = "dam_mic_read"
+    fn stop() = "dam_mic_stop"
+}
+
+pub fn start() -> i32 needs { Mic } {
+    Mic.start()
+}
+
+pub fn read(mut x: Vec<f32>) -> i64 needs { Mic } {
+    let n = x.len()
+    Mic.read(mut x, n)
+}
+
+pub fn stop() needs { Mic } {
+    Mic.stop()
+}

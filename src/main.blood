@@ -6,6 +6,11 @@
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
 ///   tinydam vad-probs VAD.onnx FILE.wav OUT.bin   (the speech probability of every 512-sample chunk, f32 LE)
 ///   tinydam compare MODEL.tzf FILE.wav --lang CODE   (GPU encoder output of the first piece against the CPU's)
+///   tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu]
+///     Live text as TinyASR's Session gives it: from the microphone, or a WAV file at real-time pace (`--fast`: as
+///     fast as it goes). Final sentences on stdout; `--partials` shows the open text on stderr as it changes;
+///     `--events` prints every event as TinyASR's harness does (F/P, audio time, start, end, text). `--sim` holds the
+///     decoding clock at 0 (the same schedule on every machine). `--chunk`: samples per push (5120).
 ///   tinydam gpu-selftest
 /// TINYDAM_TIMES=1 prints the time per stage; TINYDAM_PROFILE=1 the GPU time per kernel (much slower).
 namespace dam
@@ -14,7 +19,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words]\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words]\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -65,11 +70,175 @@ priv fn read_audio(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio } fa
     }
 }
 
+/// Options of `tinydam live`.
+priv struct LiveOpts {
+    wav: str
+    fast: bool
+    sim: bool
+    partials: bool
+    events: bool
+    chunk: u64
+    cpu: bool
+}
+
+priv fn text_of(ws: [dam.file.Word]) -> str {
+    let t: Vec<str> = []
+    for w in ws {
+        t.push(w.text.clone())
+    }
+    std.text.join(t, " ")
+}
+
+priv fn f2(x: f64) -> str {
+    let r = std.f64.round(x * 100.0).to_i64()
+    let a = if r < 0 { -r } else { r }
+    let c = a % 100
+    "${if r < 0 { "-" } else { "" }}${a / 100}.${if c < 10 { "0" } else { "" }}$c"
+}
+
+/// What `live` says about one push's events; latencies (s) of the commits: audio heard after the last word, and
+/// wall time after it was heard (real-time pace).
+priv fn show_events(evs: [dam.live.Event], o: LiveOpts, heard: f64, wall: f64, mut lat: Vec<f64>, mut wlat: Vec<f64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for e0 in evs {
+        // printed at the end of the push (as TinyASR's harness does); latency from the frame it happened at
+        let e = e0.clone()
+        let fat = if e.at > heard { heard } else { e.at }
+        e.at = heard
+        if e.commit {
+            if e.open.is_empty() {
+                continue
+            }
+            let a = e.open[0].start.to_f64()
+            let b = e.open[e.open.len() - 1].end.to_f64()
+            lat.push(fat - b)
+            wlat.push(wall - b)
+            if o.events {
+                std.sys.Stdio.write_out("F\t${f2(e.at)}\t${f2(a)}\t${f2(b)}\t${text_of(e.open)}\n")?
+            } else {
+                if o.partials {
+                    std.sys.Stdio.write_err_bytes("\r\x1b[K")?
+                }
+                std.sys.Stdio.write_out("${text_of(e.open)}\n")?
+            }
+        } else if o.partials {
+            if o.events {
+                std.sys.Stdio.write_out("P\t${f2(e.at)}\t${text_of(e.open)} | ${text_of(e.tail)}\n")?
+            } else {
+                std.sys.Stdio.write_err_bytes("\r\x1b[K${text_of(e.open)} ${text_of(e.tail)}")?
+            }
+        }
+    }
+}
+
+priv fn stats(xs: [f64]) -> str {
+    if xs.is_empty() {
+        return "none"
+    }
+    let sum = 0.0
+    let mx = xs[0]
+    for x in xs {
+        sum += x
+        if x > mx {
+            mx = x
+        }
+    }
+    "mean ${f2(sum / xs.len().to_f64())} s, max ${f2(mx)} s over ${xs.len()} sentences"
+}
+
+priv fn live(model_path: str, lang: str, vad_model: str, o: LiveOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, dam.num.Libm, dam.gpu.Metal, dam.mic.Mic, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !o.cpu && !open_gpu() {
+        return 1
+    }
+    let t0 = std.perf.now_ns()
+    let mb = std.sys.Fs.read(model_path)?
+    let model = dam.asr.load_with(move mb, true, !o.cpu) catch {
+        dam.tzf.BadModel { what } => {
+            std.sys.Stdio.eprintln("tinydam: $what")
+            return 1
+        }
+    }
+    let k = model.lang(lang) catch {
+        dam.asr.BadLang { what } => {
+            std.sys.Stdio.eprintln("tinydam: $what")
+            return 1
+        }
+    }
+    let .Some(v) = load_vad(vad_path(model_path, vad_model))? else {
+        return 1
+    }
+    let audio: Vec<f32> = []
+    if !o.wav.is_empty() {
+        audio = read_audio(o.wav)?
+        if audio.is_empty() {
+            return 1
+        }
+    }
+    let s = dam.live.new(model, k, !o.cpu, o.sim, o.partials)
+    let lat: Vec<f64> = []
+    let wlat: Vec<f64> = []
+    let load_ns = std.perf.now_ns() - t0
+    let start = std.perf.now_ns()
+    let heard: u64 = 0
+    if o.wav.is_empty() {
+        if dam.mic.start() != 0 {
+            std.sys.Stdio.eprintln("tinydam: the microphone did not start (System Settings > Privacy & Security > Microphone)")
+            return 1
+        }
+        std.sys.Stdio.eprintln("listening (Ctrl-C to stop)")
+        let buf: Vec<f32> = Vec.filled(o.chunk, 0.0f32)
+        while true {
+            let n = dam.mic.read(mut buf)
+            if n < 0 {
+                break
+            }
+            if n == 0 {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            let nu = n.to_u64()
+            heard += nu
+            let evs = s.push(model, v, buf[0..nu])
+            let wall = (std.perf.now_ns() - start).to_f64() / 1e9
+            show_events(evs, o, heard.to_f64() / 16000.0, wall, mut lat, mut wlat)?
+        }
+        dam.mic.stop()
+    } else {
+        let at: u64 = 0
+        while at < audio.len() {
+            let e = std.num.min(at + o.chunk, audio.len())
+            if !o.fast {
+                // real-time pace: this chunk is pushed once it has been "heard"
+                let due = e * 1_000_000_000 / 16000
+                let now = std.perf.now_ns() - start
+                if due > now {
+                    std.sys.Clock.sleep(std.time.nanos(due - now))
+                }
+            }
+            let evs = s.push(model, v, audio[at..e])
+            heard = e
+            let wall = (std.perf.now_ns() - start).to_f64() / 1e9
+            show_events(evs, o, heard.to_f64() / 16000.0, wall, mut lat, mut wlat)?
+            at = e
+        }
+    }
+    let evs = s.finish(model, v)
+    let wall = (std.perf.now_ns() - start).to_f64() / 1e9
+    show_events(evs, o, heard.to_f64() / 16000.0, wall, mut lat, mut wlat)?
+    let secs = heard.to_f64() / 16000.0
+    std.sys.Stdio.eprintln("audio ${f2(secs)} s, load ${ms(load_ns)} ms, wall ${f2(wall)} s; full passes ${s.fulls} taking ${ms(s.full_ns)} ms, stream ${ms(s.stream_ns)} ms; real-time factor ${f2((s.full_ns + s.stream_ns).to_f64() / 1e9 / secs)}")
+    std.sys.Stdio.eprintln("latency, audio after the last word: ${stats(lat)}")
+    if !o.fast {
+        std.sys.Stdio.eprintln("latency, wall time after the last word: ${stats(wlat)}")
+    }
+    s.close()
+    0
+}
+
 priv fn ms(ns: u64) -> u64 {
     ns / 1_000_000
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, dam.num.Libm, dam.gpu.Metal, dam.mic.Mic, std.tasks.Tasks } fails { std.sys.IoError } {
     let pos: Vec<str> = []
     let lang = ""
     let cpu = false
@@ -77,9 +246,31 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let vad_model = ""
     let format = "text"
     let batch = BATCH
+    let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false }
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
+        if args[i] == "--wav" && i + 1 < args.len() {
+            lo.wav = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--chunk" && i + 1 < args.len() {
+            lo.chunk = std.num.parse_u64(args[i + 1]) ?? 0
+            if lo.chunk == 0 {
+                std.sys.Stdio.eprintln("tinydam: --chunk takes a number of samples")
+                return 2
+            }
+            i += 2
+        } else if args[i] == "--fast" || args[i] == "--sim" || args[i] == "--partials" || args[i] == "--events" {
+            if args[i] == "--fast" {
+                lo.fast = true
+            } else if args[i] == "--sim" {
+                lo.sim = true
+            } else if args[i] == "--partials" {
+                lo.partials = true
+            } else {
+                lo.events = true
+            }
+            i += 1
+        } else if args[i] == "--lang" && i + 1 < args.len() {
             lang = args[i + 1].clone()
             i += 2
         } else if args[i] == "--batch" && i + 1 < args.len() {
@@ -136,6 +327,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         return 0
     }
     let cmd = if pos.is_empty() { "" } else { pos[0].clone() }
+    if cmd == "live" && pos.len() == 2 && !lang.is_empty() {
+        lo.cpu = cpu
+        return live(pos[1], lang, vad_model, lo)?
+    }
     if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare" || cmd == "stream-tokens" || cmd == "gpu-lanes") || lang.is_empty() {
         std.sys.Stdio.eprintln(usage())
         return 2
@@ -240,10 +435,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
     try {
-        provide { dam.num.Libm } { provide { dam.gpu.Metal } { provide { std.tasks.PoolTasks } { run(args)? } } }
+        provide { dam.num.Libm } { provide { dam.gpu.Metal } { provide { dam.mic.Mic } { provide { std.tasks.PoolTasks } { run(args)? } } } }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("tinydam: $path: $kind")

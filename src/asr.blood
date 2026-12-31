@@ -672,6 +672,19 @@ pub fn words_text(ws: [dam.file.Word]) -> str {
     std.text.join(all, " ")
 }
 
+/// One full pass over a piece of audio (model.rs `full`, beam 1): on the GPU with `r`, else on the CPU.
+pub fn Model.full(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, gpu: bool, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if gpu && !m.gpu.is_empty() {
+        return m.gpu_tokens(mut r, x, lang, mut tm)
+    }
+    m.piece_tokens(x, lang)
+}
+
+/// A new GPU run for `full` (no kernels without the GPU).
+pub fn Model.run(m: Model) -> dam.gencoder.Run needs { dam.gpu.Metal } {
+    dam.gencoder.Run.new(if m.ks.is_empty() { dam.gencoder.no_kernels() } else { m.ks[0] })
+}
+
 /// A streaming pass in language `lang` (needs the CPU encoder).
 pub fn Model.stream(m: Model, lang: u64) -> dam.stream.Stream needs { dam.num.Libm } {
     dam.stream.new(m.cpu[0], m.decoder, lang, m.chunk, m.left)

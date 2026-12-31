@@ -1,0 +1,640 @@
+/// Live recognition (port of session.rs `Session`, for models without the end-of-turn head): one streaming pass over
+/// all the audio gives the live text; the open region (after the last frozen sentence) is decoded again with full
+/// context at every short pause and every 0.32 s of new audio, with left context before it. Speech and silence:
+/// Silero VAD. A sentence ends after 1.6 s of silence, or when the full pass writes . ? ! and the next sentence has
+/// already started; `finish` freezes everything.
+namespace dam.live
+
+const SR: i64 = 16000
+/// 40 ms frames: the unit of all cuts and of the VAD flags.
+const FR: i64 = 640
+/// Left context after a cut mid-sentence (4 s).
+const CTX: i64 = 64000
+/// Frames of quiet that count as a pause (0.32 s).
+const PAUSE: i64 = 8
+/// Decode again at least this often (0.32 s) while there is new audio.
+const REFRESH: i64 = 5120
+/// Frames of speech (0.2 s) a full pass waits for when a sound begins.
+const ONSET: u64 = 5
+/// Frames of speech (0.4 s) behind words that stay when the next full pass writes nothing.
+const HEARD: u64 = 10
+/// Audio a full pass must have heard after a sentence end it writes before that sentence is frozen (s).
+const SURE: f64 = 1.5
+/// Decoded length that forces a cut at the longest pause (20 s).
+const CAP: i64 = 320000
+/// Frames of silence that end a sentence without the end-of-turn head (1.6 s).
+const END_QUIET: i64 = 40
+
+/// What changed: frozen words (`commit`), or the open words and the stream's live tail after them. `at`: the audio
+/// heard when it happened (s).
+pub struct Event {
+    commit: bool
+    at: f64
+    open: Vec<dam.file.Word>
+    tail: Vec<dam.file.Word>
+}
+
+pub struct Session {
+    lang: u64
+    li: dam.text.Lang
+    /// clock held at 0 (the decoding schedule of TinyASR's harness, the same on every machine)
+    sim: bool
+    t_start: u64
+    gpu: bool
+    partials: bool
+    run: Vec<dam.gencoder.Run>
+    stream: dam.stream.Stream
+    stoks: Vec<dam.decoder.Token>
+    /// input not making a whole frame yet
+    pending: Vec<f32>
+    /// kept audio (whole frames) and their speech flags
+    aud: Vec<f32>
+    vf: Vec<bool>
+    last_end: f64
+    aud0: i64
+    pos: i64
+    open0: i64
+    open: Vec<dam.text.W>
+    sure: Vec<dam.text.W>
+    heard: u64
+    full_at: i64
+    full_dirty: bool
+    quiet: i64
+    vbuf: Vec<f32>
+    vst: dam.vad.VadState
+    v_on: bool
+    spoke: bool
+    turn0: i64
+    gap: f64
+    ctx_len: i64
+    ended: bool
+    ntok: u64
+    dec_len: i64
+    last_shown: str
+    finished: bool
+    ev: Vec<Event>
+    skip_stream: bool
+    stream_secs: f64
+    stream_aud: i64
+    open_ends: Vec<(f64, str)>
+    prev_ends: Vec<(f64, str)>
+    last_frozen: Vec<(f64, str)>
+    /// time spent (ns): full passes, the stream; full passes made
+    full_ns: u64
+    stream_ns: u64
+    fulls: u64
+    tm: dam.asr.Times
+}
+
+pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.num.Libm, dam.gpu.Metal } {
+    let run: Vec<dam.gencoder.Run> = []
+    if gpu {
+        run.push(m.run())
+    }
+    Session {
+        lang,
+        li: m.langs[lang].clone(),
+        sim,
+        t_start: std.perf.now_ns(),
+        gpu,
+        partials,
+        run,
+        stream: m.stream(lang),
+        stoks: [],
+        pending: [],
+        aud: [],
+        vf: [],
+        last_end: 0.0,
+        aud0: 0,
+        pos: 0,
+        open0: 0,
+        open: [],
+        sure: [],
+        heard: 0,
+        full_at: 0,
+        full_dirty: false,
+        quiet: 0,
+        vbuf: [],
+        vst: dam.vad.VadState.new(),
+        v_on: false,
+        spoke: false,
+        turn0: 0,
+        gap: 0.0,
+        ctx_len: 0,
+        ended: true,
+        ntok: 0,
+        dec_len: 0,
+        last_shown: "",
+        finished: false,
+        ev: [],
+        skip_stream: false,
+        stream_secs: 0.0,
+        stream_aud: 0,
+        open_ends: [],
+        prev_ends: [],
+        last_frozen: [],
+        full_ns: 0,
+        stream_ns: 0,
+        fulls: 0,
+        tm: dam.asr.Times.new(),
+    }
+}
+
+/// Release the GPU buffers.
+pub fn Session.close(s: Session) needs { dam.gpu.Metal } {
+    for r in s.run {
+        r.close()
+    }
+}
+
+priv fn imax(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn imin(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn nchars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn Session.now(s: Session) -> f64 {
+    if s.sim {
+        return 0.0
+    }
+    (std.perf.now_ns() - s.t_start).to_f64() / 1e9
+}
+
+priv fn Session.take_events(mut s: Session) -> Vec<Event> {
+    std.mem.take(mut s.ev)
+}
+
+/// Feed 16 kHz audio (any length); what changed.
+pub fn Session.push(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, x: [f32]) -> Vec<Event> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if s.finished {
+        return []
+    }
+    for a in x {
+        s.pending.push(a)
+    }
+    let fr = FR.to_u64()
+    let n = s.pending.len() / fr * fr
+    let i: u64 = 0
+    while i < n {
+        let f = s.pending.slice(i, i + fr)
+        s.frame(m, v, f)
+        i += fr
+    }
+    if n > 0 {
+        s.pending = s.pending.slice(n, s.pending.len())
+    }
+    s.take_events()
+}
+
+/// End of audio: everything is frozen (the last commit), then nothing more happens.
+pub fn Session.finish(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) -> Vec<Event> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if s.finished {
+        return []
+    }
+    if !s.pending.is_empty() {
+        let rest = std.mem.take(mut s.pending)
+        s.frame(m, v, rest)
+    }
+    s.finished = true
+    if !s.skip_stream {
+        let _ = m.stream_finish(mut s.stream)
+    }
+    s.redecode(m, true)
+    // close_last: without the end-of-turn head the text stays
+    s.commit(m, true)
+    s.stoks.clear()
+    s.display(m)
+    s.take_events()
+}
+
+/// Words out with the given texts, timed by `spans` from `from` (s).
+priv fn Session.out(s: Session, ws: [dam.text.W], texts: [str], from: f64) -> Vec<dam.file.Word> {
+    let tw: Vec<dam.text.W> = []
+    for i in 0..ws.len() {
+        tw.push(dam.text.W { w: texts[i].clone(), t: ws[i].t, te: ws[i].te, tw: ws[i].tw })
+    }
+    let sp = dam.text.spans(tw, from, s.vf, s.aud0 / FR)
+    let out: Vec<dam.file.Word> = []
+    for i in 0..tw.len() {
+        let (a, b) = sp[i]
+        out.push(dam.file.Word { text: dam.text.show_quotes(texts[i], s.li), start: a, end: b })
+    }
+    out
+}
+
+priv fn texts_of(ws: [dam.text.W]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in ws {
+        out.push(w.w.clone())
+    }
+    out
+}
+
+priv fn Session.stream_words(s: Session, m: dam.asr.Model) -> Vec<dam.text.W> {
+    dam.text.timed_words(m.pieces, s.stoks, 0.0)
+}
+
+/// Keep only the audio a full pass can still need (open region and left context).
+priv fn Session.trim(mut s: Session, m: dam.asr.Model) {
+    let keep = imax(s.open0 - CTX, 0)
+    let k = imin(imax((keep - s.aud0) / FR, 0), s.aud.len().to_i64() / FR)
+    let ku = k.to_u64()
+    let fr = FR.to_u64()
+    s.aud = s.aud.slice(ku * fr, s.aud.len())
+    s.vf = s.vf.slice(std.num.min(ku, s.vf.len()), s.vf.len())
+    s.aud0 += k * FR
+    // stream tokens before that too, up to a word start (the words after it come out the same)
+    let first: Option<u64> = .None
+    for i in 0..s.stoks.len() {
+        if s.stoks[i].frame.to_i64() * FR >= keep {
+            first = .Some(i)
+            break
+        }
+    }
+    let .Some(i) = first else {
+        return
+    }
+    let j = i
+    while j >= 1 {
+        let id = s.stoks[j].id
+        if id < m.pieces.len() && m.pieces[id].starts_with("▁") {
+            break
+        }
+        j -= 1
+    }
+    if j >= 1 {
+        s.stoks = s.stoks.slice(j, s.stoks.len())
+        s.ntok = if s.ntok > j { s.ntok - j } else { 0 }
+    }
+}
+
+/// Capital after . ? ! (the full pass sees the frozen sentence as left context and often goes on in lower case).
+priv fn Session.cap_first(s: Session, ws: [dam.text.W]) -> Vec<dam.file.Word> {
+    let t = texts_of(ws)
+    if !t.is_empty() && s.ended {
+        t[0] = dam.text.cap(t[0])
+    }
+    s.out(ws, t, s.last_end)
+}
+
+/// The open region and the live tail, when they change.
+priv fn Session.display(mut s: Session, m: dam.asr.Model) {
+    if !s.partials {
+        return
+    }
+    let o0 = s.open0.to_f64() / SR.to_f64()
+    let after = if s.open.is_empty() { o0 } else { s.open[s.open.len() - 1].te + 0.04 }
+    let tw = s.stream_words(m)
+    tw.retain { w => w.t >= after && w.t >= o0 }
+    // stream words that repeat or prefix-match the last open (or just frozen) words within 0.8 s go
+    let has_last = false
+    let lw_te = 0.0
+    let last: Vec<str> = []
+    if !s.open.is_empty() {
+        has_last = true
+        lw_te = s.open[s.open.len() - 1].te
+        let a = if s.open.len() > 3 { s.open.len() - 3 } else { 0 }
+        for q in a..s.open.len() {
+            last.push(dam.text.norm(s.open[q].w))
+        }
+    } else if !s.last_frozen.is_empty() {
+        has_last = true
+        let (te, _) = s.last_frozen[s.last_frozen.len() - 1]
+        lw_te = te
+        for (_, w) in s.last_frozen {
+            last.push(w.clone())
+        }
+    }
+    if has_last {
+        let k: u64 = 0
+        let j: u64 = 0
+        while k < tw.len() && tw[k].t < lw_te + 0.8 {
+            let nt = dam.text.norm(tw[k].w)
+            let found: Option<u64> = .None
+            for q in std.num.min(j, last.len())..last.len() {
+                let w = last[q]
+                if w == nt || (!w.is_empty() && nchars(nt) >= 2 && (w.starts_with(nt) || nt.starts_with(w))) {
+                    found = .Some(q)
+                    break
+                }
+            }
+            let .Some(q) = found else {
+                break
+            }
+            j = q + 1
+            k += 1
+        }
+        tw = tw.slice(k, tw.len())
+    }
+    let open = s.cap_first(s.open)
+    let from = if open.is_empty() { s.last_end } else { open[open.len() - 1].end.to_f64() }
+    let tail = s.out(tw, texts_of(tw), from)
+    if s.open.is_empty() && s.ended {
+        for q in 0..tail.len() {
+            if dam.text.has_alnum(tail[q].text) {
+                tail[q].text = dam.text.cap(tail[q].text)
+                break
+            }
+        }
+    }
+    let key = ""
+    for w in open {
+        key.push(w.text)
+        key.push(" ")
+    }
+    key.push("\u{0} ")
+    for w in tail {
+        key.push(w.text)
+        key.push(" ")
+    }
+    if key != s.last_shown {
+        s.last_shown = key
+        s.ev.push(Event { commit: false, at: s.pos.to_f64() / SR.to_f64(), open, tail })
+    }
+}
+
+priv fn near(w: dam.text.W, l: [dam.text.W]) -> bool {
+    let nw = dam.text.norm(w.w)
+    for o in l {
+        let d = o.te - w.te
+        if (d < 0.5 && d > -0.5) && dam.text.norm(o.w) == nw {
+            return true
+        }
+    }
+    false
+}
+
+/// The open region decoded again with full context (and its left context).
+priv fn Session.redecode(mut s: Session, m: dam.asr.Model, final_pass: bool) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a full
+    // pass, 4 s after a forced cut mid-sentence
+    let a = imax(s.aud0, s.open0 - s.ctx_len) / FR
+    let b = s.pos / FR
+    if b * FR - s.open0 < SR / 5 {
+        return
+    }
+    let f0 = s.aud0 / FR
+    let na = s.aud.len().to_i64() / FR
+    let nv = s.vf.len()
+    let i = (a - f0).to_u64()
+    let j = imin(b - f0, na).to_u64()
+    let v = s.vf[std.num.min(i, nv)..std.num.min(j, nv)]
+    let map = dam.file.kept_v(v, j - i, a.to_u64())
+    s.dec_len = map.len().to_i64() * FR
+    if map.is_empty() {
+        return
+    }
+    let x = dam.file.audio_from(s.aud, f0.to_u64(), map)
+    let t0 = s.now()
+    let w0 = std.perf.now_ns()
+    let tk0 = m.full(mut s.run[0], x, s.lang, s.gpu, mut s.tm)
+    s.full_ns += std.perf.now_ns() - w0
+    s.fulls += 1
+    let secs = s.now() - t0
+    if !s.skip_stream && x.len() >= SR.to_u64() {
+        let rtf = secs / (x.len().to_f64() / SR.to_f64())
+        if rtf > 0.45 {
+            s.skip_stream = true
+            s.stoks.clear()
+        }
+    }
+    let mult = if s.skip_stream { 1.5 } else { 2.0 }
+    s.gap = mult * secs * SR.to_f64()
+    // output frames are 40 ms = one input frame: back to the recording's frames
+    let tk = dam.file.remap(tk0, map)
+    let all = dam.text.timed_words(m.pieces, tk, 0.0)
+    let prev = std.mem.take(mut s.open)
+    // the left context's own words are dropped
+    let o0 = s.open0.to_f64() / SR.to_f64() - 0.02
+    let open = all
+    open.retain { w => w.t >= o0 }
+    // a full pass never takes away words that two in a row wrote; one that writes nothing keeps words heard enough
+    let wrote = !open.is_empty()
+    if open.len() < prev.len() {
+        let t1 = if open.is_empty() { 1e300 } else { open[0].t - 0.1 }
+        let keep: Vec<dam.text.W> = []
+        for w in prev {
+            if w.te < t1 && (near(w, s.sure) || (open.is_empty() && s.heard >= HEARD)) {
+                keep.push(w.clone())
+            }
+        }
+        for w in move open {
+            keep.push(w)
+        }
+        open = keep
+    }
+    if wrote {
+        let h: u64 = 0
+        for f in v {
+            if f {
+                h += 1
+            }
+        }
+        s.heard = h
+    }
+    let sure: Vec<dam.text.W> = []
+    let ends: Vec<(f64, str)> = []
+    for w in open {
+        if near(w, prev) {
+            sure.push(w.clone())
+        }
+        if dam.text.is_end(w.w, s.li) {
+            ends.push((w.te, dam.text.norm(w.w)))
+        }
+    }
+    s.sure = sure
+    s.prev_ends = std.mem.replace(mut s.open_ends, ends)
+    s.open = open
+    s.full_at = b * FR
+    s.full_dirty = false
+    s.ntok = s.stoks.len()
+    s.commit(m, false)
+}
+
+/// The first n open words are final; the open region starts again at sample `cut`, with `ctx` samples of left context.
+priv fn Session.freeze(mut s: Session, m: dam.asr.Model, n: u64, cut: i64, ctx: i64) {
+    if n == 0 {
+        return
+    }
+    let ws: Vec<dam.text.W> = s.open.slice(0, n)
+    if s.ended {
+        ws[0].w = dam.text.cap(ws[0].w)
+    }
+    let bw = dam.text.balance_words(move ws)
+    let words = s.out(bw, texts_of(bw), s.last_end)
+    if !words.is_empty() {
+        s.last_end = words[words.len() - 1].end.to_f64()
+    }
+    s.ev.push(Event { commit: true, at: s.pos.to_f64() / SR.to_f64(), open: words, tail: [] })
+    s.ended = dam.text.is_end(s.open[n - 1].w, s.li)
+    let lf: Vec<(f64, str)> = []
+    for q in (if n > 3 { n - 3 } else { 0 })..n {
+        lf.push((s.open[q].te, dam.text.norm(s.open[q].w)))
+    }
+    s.last_frozen = lf
+    let b = std.f64.round(cut.to_f64() / FR.to_f64()).to_i64() * FR
+    s.open = s.open.slice(n, s.open.len())
+    s.open0 = b
+    s.ctx_len = ctx
+    s.trim(m)
+}
+
+/// Sample halfway between word j and j + 1.
+priv fn at(ws: [dam.text.W], j: u64) -> i64 {
+    std.f64.round((ws[j].te + ws[j + 1].t) / 2.0 * SR.to_f64()).to_i64()
+}
+
+priv fn Session.commit(mut s: Session, m: dam.asr.Model, all: bool) {
+    if all {
+        s.freeze(m, s.open.len(), s.pos, 0)
+        return
+    }
+    let n = s.open.len()
+    // a sentence end that the next sentence has already followed, once the full pass heard SURE of audio after it and
+    // the one before wrote it there too
+    if n >= 2 {
+        let j = n - 1
+        while j > 0 {
+            j -= 1
+            if !dam.text.is_end(s.open[j].w, s.li) {
+                continue
+            }
+            let te = s.open[j].te
+            let heard = s.full_at.to_f64() / SR.to_f64() - te >= SURE
+            let nw = dam.text.norm(s.open[j].w)
+            let again = false
+            for (pt, pw) in s.prev_ends {
+                let d = pt - te
+                if d < 0.12 && d > -0.12 && pw == nw {
+                    again = true
+                }
+            }
+            if !heard || !again {
+                return
+            }
+            let c = at(s.open, j)
+            s.freeze(m, j + 1, c, SR)
+            return
+        }
+    }
+    // no dot: when the decoded audio passes CAP, cut at the longest pause between words
+    if s.dec_len > CAP && n > 1 {
+        if dam.text.longest_pause(s.open) is .Some(j) {
+            let c = at(s.open, j)
+            s.freeze(m, j + 1, c, CTX)
+        }
+    }
+}
+
+/// The sentence is over: the open text frozen, words the full pass did not give taken from the stream; a full stop if
+/// the model wrote no end.
+priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let p0 = s.pos - s.quiet * FR
+    if s.full_dirty || s.full_at < s.pos - FR {
+        s.redecode(m, true)
+    }
+    let o0 = s.open0.to_f64() / SR.to_f64()
+    let after = if s.open.is_empty() { o0 } else { s.open[s.open.len() - 1].te + 0.04 }
+    let lim = p0.to_f64() / SR.to_f64() + 0.5
+    for w in move s.stream_words(m) {
+        if w.t >= after && w.t >= o0 && w.t < lim {
+            s.open.push(w)
+        }
+    }
+    s.spoke = false
+    s.turn0 = s.pos
+    if s.open.is_empty() {
+        // nothing said (a noise the VAD took for speech): done with this audio
+        s.open0 = s.pos - FR
+        s.ctx_len = 0
+        s.trim(m)
+        return
+    }
+    let l = s.open.len() - 1
+    s.open[l].w = dam.text.close(s.open[l].w, s.li)
+    s.freeze(m, s.open.len(), s.pos - FR, 0)
+}
+
+/// One 40 ms frame (the last one of the audio may be shorter: zero padded).
+priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32]) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let f: Vec<f32> = Vec.filled(FR.to_u64(), 0.0f32)
+    for i in 0..fr.len() {
+        f[i] = fr[i]
+    }
+    for a in f {
+        s.aud.push(a)
+    }
+    s.pos += FR
+    if !s.skip_stream {
+        let t0 = s.now()
+        let w0 = std.perf.now_ns()
+        for t in m.accept(mut s.stream, fr) {
+            s.stoks.push(t)
+        }
+        s.stream_ns += std.perf.now_ns() - w0
+        s.stream_secs += s.now() - t0
+        s.stream_aud += FR
+        // streaming alone over half of real time: drop it and rely on the full passes
+        if s.stream_aud >= SR && s.stream_secs / (s.stream_aud.to_f64() / SR.to_f64()) > 0.55 {
+            s.skip_stream = true
+            s.stoks.clear()
+        }
+    }
+    // Silero, 32 ms chunks; speech from p > vad_on until p <= vad_off
+    for a in f {
+        s.vbuf.push(a)
+    }
+    let ck = dam.vad.CHUNK
+    let at0: u64 = 0
+    while s.vbuf.len() - at0 >= ck {
+        let p = v.chunk(mut s.vst, s.vbuf[at0..at0 + ck])
+        at0 += ck
+        s.v_on = p > m.vad_on || (s.v_on && p > m.vad_off)
+    }
+    if at0 > 0 {
+        s.vbuf = s.vbuf.slice(at0, s.vbuf.len())
+    }
+    let voiced = s.v_on
+    if voiced {
+        s.spoke = true
+    } else if s.spoke {
+        let q = s.quiet + 1
+        s.quiet = q
+        if q == END_QUIET {
+            s.end_sentence(m)
+        }
+        s.quiet = q - 1
+    }
+    s.quiet = if voiced { 0 } else { s.quiet + 1 }
+    s.vf.push(voiced)
+    if voiced {
+        s.full_dirty = true
+    }
+    if s.stoks.len() > s.ntok {
+        s.full_dirty = true
+    }
+    // not on the first moments of a sound: the model guesses whole words from 40 ms of it
+    let onset = false
+    if voiced {
+        let n = s.vf.len()
+        for q in (if n > ONSET { n - ONSET } else { 0 })..n {
+            if !s.vf[q] {
+                onset = true
+            }
+        }
+    }
+    if s.full_dirty && !onset && (s.pos - s.full_at).to_f64() >= s.gap && (s.quiet >= PAUSE || s.pos - s.full_at >= REFRESH) {
+        s.redecode(m, false)
+    }
+    s.display(m)
+}

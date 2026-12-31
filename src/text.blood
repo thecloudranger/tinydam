@@ -257,7 +257,7 @@ pub struct W {
     tw: f64
 }
 
-priv fn has_alnum(s: str) -> bool {
+pub fn has_alnum(s: str) -> bool {
     for c in s.chars() {
         if alnum(c) {
             return true
