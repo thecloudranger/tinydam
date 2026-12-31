@@ -87,10 +87,8 @@ pub struct Session {
 }
 
 pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.num.Libm, dam.gpu.Metal } {
-    let run: Vec<dam.gencoder.Run> = []
-    if gpu {
-        run.push(m.run())
-    }
+    // a run with no kernels when the full passes are on the CPU
+    let run: Vec<dam.gencoder.Run> = [m.run()]
     Session {
         lang,
         li: m.langs[lang].clone(),
