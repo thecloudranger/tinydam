@@ -10,3 +10,4 @@ media/
 *.wav
 *.onnx
 .DS_Store
+__pycache__/
