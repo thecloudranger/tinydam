@@ -13,6 +13,8 @@
 /// tridiagonal problem from Sturm bisection and inverse iteration.
 namespace dam.speakers.cluster
 
+/// The most speakers: the cap of a found count and the largest count that may be asked for.
+pub const MAX_SPEAKERS: u64 = 12
 const AHC_MAX: u64 = 40
 const AHC_STOP: f64 = 0.4
 const P_KEEP: f64 = 0.012

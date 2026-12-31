@@ -177,3 +177,15 @@ test "clusters of 4 windows or fewer join the nearest big one" {
         assert distinct(l) == 2
     }
 }
+
+test "the default cap allows up to 12 speakers" {
+    provide { std.tasks.PoolTasks } {
+        assert dam.speakers.cluster.MAX_SPEAKERS == 12
+        let sizes: [u64; 10] = [60, 55, 50, 45, 60, 40, 50, 45, 55, 40]
+        let x = blobs(sizes, 11)
+        let l = dam.speakers.cluster.cluster(x, 500, dam.speakers.cluster.Options { speakers: 0, max_speakers: dam.speakers.cluster.MAX_SPEAKERS })
+        assert distinct(l) == 10
+        let l2 = dam.speakers.cluster.cluster(x, 500, dam.speakers.cluster.Options { speakers: 12, max_speakers: dam.speakers.cluster.MAX_SPEAKERS })
+        assert distinct(l2) == 12
+    }
+}
