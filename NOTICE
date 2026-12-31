@@ -1,0 +1,14 @@
+tinydam
+
+tinydam is a port, written from scratch in the Blood language, of TinyASR's
+speech recognition pipeline.
+
+TinyASR
+  https://github.com/dkaraush/tinyasr
+  Copyright Telegram / dkaraush
+  Licensed under the Apache License, Version 2.0
+
+The model files tinydam reads are TinyASR's models:
+  https://huggingface.co/TelegramMessenger/TinyASR
+
+tinydam is licensed under the Apache License, Version 2.0 (see LICENSE).
