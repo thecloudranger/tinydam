@@ -30,7 +30,7 @@ priv fn ms(ns: u64) -> u64 {
     ns / 1_000_000
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dam.num.Libm, dam.gpu.Metal } fails { std.sys.IoError } {
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } fails { std.sys.IoError } {
     let pos: Vec<str> = []
     let lang = ""
     let cpu = false
@@ -118,7 +118,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         std.sys.Stdio.eprintln("load ${ms(t1 - t0)} ms, transcribe ${ms(t2 - t1)} ms, audio $secs s")
         if use_gpu {
             let gms = (tm.gpu * 1000.0).to_u64()
-            std.sys.Stdio.eprintln("  fbank ${ms(tm.fbank)} ms, encode (GPU, waited) ${ms(tm.encode_wait)} ms (GPU busy $gms ms), read back ${ms(tm.readback)} ms, decode ${ms(tm.decode)} ms, ${tm.batches} batches")
+            std.sys.Stdio.eprintln("  fbank ${ms(tm.fbank)} ms, waiting for the GPU ${ms(tm.encode_wait)} ms (GPU busy $gms ms), read back ${ms(tm.readback)} ms, decode ${ms(tm.decode)} ms, ${tm.batches} batches")
         }
     }
     dam.gpu.Metal.report()
@@ -128,7 +128,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     try {
-        provide { dam.num.Libm } { provide { dam.gpu.Metal } { run(args)? } }
+        provide { dam.num.Libm } { provide { dam.gpu.Metal } { provide { std.tasks.PoolTasks } { run(args)? } } }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("tinydam: $path: $kind")

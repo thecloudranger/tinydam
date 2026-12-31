@@ -147,69 +147,109 @@ pub fn Times.new() -> Times {
     Times { fbank: 0, encode_wait: 0, readback: 0, decode: 0, gpu: 0.0, batches: 0 }
 }
 
-/// Pieces a..b of the audio as one GPU batch (all of the same length, at least 16 frames): their features into
-/// one buffer, encoded; returns the joiner projections per piece.
-priv fn gpu_batch(e: dam.gencoder.GEncoder, mut r: dam.gencoder.Run, audio: [f32], a: u64, b: u64, lang: u64, mut tm: Times) -> Vec<Vec<f32>> needs { dam.num.Libm, dam.gpu.Metal } {
-    let nb = b - a
-    let first = a * PIECE
-    let len = std.num.min(first + PIECE, audio.len()) - first
-    let t = dam.fbank.num_frames(len)
-    let s1 = std.perf.now_ns()
+/// Fbank features of pieces a..b (each `len` samples, t frames) into buffer `fe`, in parallel.
+priv fn batch_features(audio: [f32], a: u64, b: u64, len: u64, t: u64, fe: dam.gpu.Buf) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     let fb = dam.fbank.Fbank.new()
-    let feats = r.take(nb * t * dam.fbank.BINS)
+    let ps: Vec<u64> = []
     for p in a..b {
-        let x0 = p * PIECE
-        let f = fb.frames(audio[x0..x0 + len], t)
-        feats.put((p - a) * t * dam.fbank.BINS, f)
+        ps.push(p)
     }
-    let s2 = std.perf.now_ns()
-    let (ep, enc, te) = e.encode(mut r, feats, nb, t, lang)
-    dam.gpu.Metal.commit()
-    tm.gpu = tm.gpu + dam.gpu.Metal.wait()
-    let s3 = std.perf.now_ns()
-    let jd = e.joiner_dim()
-    let out: Vec<Vec<f32>> = []
-    for q in 0..nb {
-        out.push(ep.get(q * te * jd, te * jd))
+    let fs = std.tasks.par_map(ps, { p => fb.frames(audio[p * PIECE..p * PIECE + len], t) })
+    for q in 0..fs.len() {
+        fe.put(q * t * dam.fbank.BINS, fs[q])
     }
-    r.done(feats)
-    r.done(ep)
-    r.done(enc)
-    tm.fbank += s2 - s1
-    tm.encode_wait += s3 - s2
-    tm.readback += std.perf.now_ns() - s3
-    tm.batches += 1
-    out
 }
 
-/// The text of a recording with the encoder on the GPU, `batch` pieces per pass.
-pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal } {
+/// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
+/// GPU together; while it encodes one batch the CPU decodes the previous one (a piece per thread) and computes the
+/// next one's features.
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, batch: u64, mma: bool, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if m.gpu.is_empty() {
         return ""
     }
     let e = m.gpu[0]
+    let dc = m.decoder
     let r = dam.gencoder.Run.new(dam.gencoder.kernels())
     r.mma = mma
     let n = piece_count(audio.len())
     let full = audio.len() / PIECE
     let jd = e.joiner_dim()
-    let toks: Vec<Vec<dam.decoder.Token>> = []
+    // batches (first piece, end, samples per piece); pieces under 16 frames give no tokens
+    let ba: Vec<u64> = []
+    let bb: Vec<u64> = []
+    let bl: Vec<u64> = []
     let a: u64 = 0
     while a < n {
         let b = if a < full { std.num.min(a + batch, full) } else { n }
         let len = std.num.min(a * PIECE + PIECE, audio.len()) - a * PIECE
-        if dam.fbank.num_frames(len) < 16 {
-            toks.push([])
-            a = b
-            continue
+        if dam.fbank.num_frames(len) >= 16 {
+            ba.push(a)
+            bb.push(b)
+            bl.push(len)
         }
-        let eps = gpu_batch(e, mut r, audio, a, b, lang, mut tm)
-        let d0 = std.perf.now_ns()
-        for ep in eps {
-            toks.push(m.decoder.greedy_ep(ep, ep.len() / jd, lang))
-        }
-        tm.decode += std.perf.now_ns() - d0
         a = b
+    }
+    let toks: Vec<Vec<dam.decoder.Token>> = []
+    for _ in 0..n {
+        toks.push([])
+    }
+    let tmax = dam.fbank.num_frames(PIECE)
+    let fe: Vec<dam.gpu.Buf> = [dam.gpu.alloc(batch * tmax * dam.fbank.BINS), dam.gpu.alloc(batch * tmax * dam.fbank.BINS)]
+    let nbt = ba.len()
+    if nbt > 0 {
+        let s0 = std.perf.now_ns()
+        batch_features(audio, ba[0], bb[0], bl[0], dam.fbank.num_frames(bl[0]), fe[0])
+        tm.fbank += std.perf.now_ns() - s0
+    }
+    let prev: Vec<Vec<f32>> = []
+    let prev_a: u64 = 0
+    for k in 0..nbt {
+        let t = dam.fbank.num_frames(bl[k])
+        let nb = bb[k] - ba[k]
+        let (ep, enc, te) = e.encode(mut r, fe[k % 2], nb, t, lang)
+        dam.gpu.Metal.commit()
+        let s1 = std.perf.now_ns()
+        if !prev.is_empty() {
+            let pt = std.tasks.par_map(prev, { x => dc.greedy_ep(x, x.len() / jd, lang) })
+            let q = prev_a
+            for v in move pt {
+                toks[q] = v
+                q += 1
+            }
+        }
+        let s2 = std.perf.now_ns()
+        if k + 1 < nbt {
+            batch_features(audio, ba[k + 1], bb[k + 1], bl[k + 1], dam.fbank.num_frames(bl[k + 1]), fe[(k + 1) % 2])
+        }
+        let s3 = std.perf.now_ns()
+        tm.gpu = tm.gpu + dam.gpu.Metal.wait()
+        let s4 = std.perf.now_ns()
+        let out: Vec<Vec<f32>> = []
+        for q in 0..nb {
+            out.push(ep.get(q * te * jd, te * jd))
+        }
+        r.done(ep)
+        r.done(enc)
+        prev = out
+        prev_a = ba[k]
+        tm.decode += s2 - s1
+        tm.fbank += s3 - s2
+        tm.encode_wait += s4 - s3
+        tm.readback += std.perf.now_ns() - s4
+        tm.batches += 1
+    }
+    let s5 = std.perf.now_ns()
+    if !prev.is_empty() {
+        let pt = std.tasks.par_map(prev, { x => dc.greedy_ep(x, x.len() / jd, lang) })
+        let q = prev_a
+        for v in move pt {
+            toks[q] = v
+            q += 1
+        }
+    }
+    tm.decode += std.perf.now_ns() - s5
+    for f in fe {
+        f.release()
     }
     r.close()
     m.text(toks, lang)

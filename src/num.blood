@@ -5,7 +5,7 @@ namespace dam.num
 
 /// The C maths library, for the few results that must match it bit for bit (TinyASR calls it through Rust's
 /// f32 / f64 methods; on macOS a Rust `sin` and `cos` of one f64 become one `__sincos_stret` call).
-pub extern service Libm {
+pub shareable extern service Libm {
     fn logf(x: f32) -> f32 = "logf"
     fn atanf(x: f32) -> f32 = "atanf"
     fn cosf(x: f32) -> f32 = "cosf"
