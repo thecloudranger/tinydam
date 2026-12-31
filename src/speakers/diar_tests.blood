@@ -118,3 +118,20 @@ test "a splice of two speakers: two speakers, each change found within 1 s" {
         }
     }
 }
+
+priv fn tn(a: f64, b: f64, s: u64) -> dam.speakers.Turn {
+    dam.speakers.Turn { a: (a * 16000.0).to_u64(), b: (b * 16000.0).to_u64(), speaker: s }
+}
+
+test "smoothing: a turn of one hop or less between two turns of one speaker joins them" {
+    let t = dam.speakers.smooth([tn(0.0, 10.0, 1), tn(10.0, 10.75, 2), tn(10.75, 20.0, 1), tn(20.0, 21.5, 2), tn(21.5, 30.0, 1)])
+    assert t.len() == 3
+    assert t[0].speaker == 1 && t[0].a == 0 && t[0].b == 320000
+    assert t[1].speaker == 2 && t[1].b - t[1].a == 24000
+    // across a pause the short turn takes the speaker but the turns stay apart
+    let u = dam.speakers.smooth([tn(0.0, 5.0, 1), tn(6.0, 6.6, 2), tn(7.0, 9.0, 1)])
+    assert u.len() == 3 && u[1].speaker == 1
+    // at the edges, or between two other speakers, a short turn stays
+    let v = dam.speakers.smooth([tn(0.0, 0.5, 2), tn(0.5, 5.0, 1), tn(5.0, 5.5, 3), tn(5.5, 9.0, 2)])
+    assert v.len() == 4 && v[0].speaker == v[3].speaker && v[2].speaker == 3
+}

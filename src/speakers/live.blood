@@ -1,0 +1,124 @@
+/// Live speaker labels (our design; no source covers it): each finished sentence's windows are embedded as file
+/// mode embeds them (dam.speakers.windows over the sentence's span) and join the speaker whose running centroid
+/// (the sum of its unit-length embeddings, compared by cosine) is nearest, when that cosine is at least 0.5;
+/// otherwise they start a new speaker, up to the cap (the given count, else max_speakers); a window with under 1 s
+/// of audio only joins the nearest speaker (it is too noisy to start one). The sentence takes the
+/// speaker most of its windows got. Those labels are provisional: `finish` clusters every window again offline
+/// (dam.speakers.cluster, as file mode does) and gives the final turns.
+namespace dam.speakers.live
+
+/// The cosine at which a window joins an existing speaker.
+pub const JOIN: f64 = 0.5
+
+pub struct Live {
+    o: dam.speakers.cluster.Options
+    /// per speaker: the sum of its embeddings
+    cents: Vec<Vec<f64>>
+    wins: Vec<dam.speakers.Span>
+    embs: Vec<f32>
+    last: u64
+}
+
+pub fn Live.new(o: dam.speakers.cluster.Options) -> Live {
+    Live { o, cents: [], wins: [], embs: [], last: 0 }
+}
+
+/// Windows with less audio than this (1 s) are too noisy to start a speaker.
+const SEED: u64 = 16000
+
+/// Speakers started so far.
+pub fn Live.speakers(lv: Live) -> u64 {
+    lv.cents.len()
+}
+
+/// The nearest speaker of a short window's embedding (1.., or 1 before any speaker); no centroid moves.
+pub fn Live.assign_short(lv: Live, e: [f32]) -> u64 {
+    let (j, _) = lv.nearest(e)
+    j + 1
+}
+
+/// The speaker (0-based) whose centroid has the highest cosine with e, and that cosine (MIN when none).
+priv fn Live.nearest(lv: Live, e: [f32]) -> (u64, f64) {
+    let d = e.len()
+    let best: u64 = 0
+    let bs = std.f64.MIN
+    for j in 0..lv.cents.len() {
+        let c = lv.cents.get_view(j) ?? return (0, std.f64.MIN)
+        let dot = 0.0
+        let nn = 0.0
+        for t in 0..d {
+            dot += c[t] * e[t].to_f64()
+            nn += c[t] * c[t]
+        }
+        let cs = dot / std.f64.sqrt(std.f64.max(nn, 1e-30))
+        if cs > bs {
+            bs = cs
+            best = j
+        }
+    }
+    (best, bs)
+}
+
+/// The provisional speaker (1..) of one unit-length embedding; the centroids move to take it in.
+pub fn Live.assign(mut lv: Live, e: [f32]) -> u64 {
+    let d = e.len()
+    let cap = if lv.o.speakers > 0 { lv.o.speakers } else { std.num.max(lv.o.max_speakers, 1) }
+    let (best, bs) = lv.nearest(e)
+    if lv.cents.is_empty() || (bs < JOIN && lv.cents.len() < cap) {
+        let c: Vec<f64> = []
+        for t in 0..d {
+            c.push(e[t].to_f64())
+        }
+        lv.cents.push(c)
+        return lv.cents.len()
+    }
+    for t in 0..d {
+        lv.cents[best][t] = lv.cents[best][t] + e[t].to_f64()
+    }
+    best + 1
+}
+
+/// The provisional speaker of a finished sentence (samples `seg` of `audio`, which starts at sample 0 of the
+/// session); a sentence too short for a window keeps the last sentence's speaker (0 before any).
+pub fn Live.add(mut lv: Live, s: dam.speakers.Speakers, audio: [f32], seg: dam.speakers.Span) -> u64 needs { dam.num.Libm, std.tasks.Tasks } {
+    let b = std.num.min(seg.b, audio.len())
+    if b <= seg.a {
+        return lv.last
+    }
+    let ws = dam.speakers.windows([dam.speakers.Span { a: seg.a, b }])
+    if ws.is_empty() {
+        return lv.last
+    }
+    let d = dam.speakers.campp.DIM
+    let e = s.embed(audio, ws)
+    let votes: Map<u64, u64> = Map.new()
+    for i in 0..ws.len() {
+        let k = if ws[i].b - ws[i].a < SEED { lv.assign_short(e[i * d..(i + 1) * d]) } else { lv.assign(e[i * d..(i + 1) * d]) }
+        votes.insert(k, (votes.lookup(k) ?? 0) + 1)
+        lv.wins.push(ws[i])
+    }
+    for v in e {
+        lv.embs.push(v)
+    }
+    let top: u64 = 0
+    let tv: u64 = 0
+    for k in 1..lv.cents.len() + 2 {
+        let v = votes.lookup(k) ?? 0
+        if v > tv {
+            tv = v
+            top = k
+        }
+    }
+    lv.last = top
+    top
+}
+
+/// The final turns: every window clustered again, as in file mode (smoothed unless `smoothing` is false).
+pub fn Live.finish(lv: Live, smoothing: bool) -> Vec<dam.speakers.Turn> needs { std.tasks.Tasks } {
+    if lv.wins.is_empty() {
+        return []
+    }
+    let lab = dam.speakers.cluster.cluster(lv.embs, lv.wins.len(), lv.o)
+    let t = dam.speakers.turns(lv.wins, lab)
+    if smoothing { dam.speakers.smooth(t) } else { t }
+}

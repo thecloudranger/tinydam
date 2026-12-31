@@ -22,6 +22,7 @@ const MINOR: u64 = 4
 const MERGE: f64 = 0.8
 const ROWS: u64 = 128
 
+@derive(Copy)
 pub struct Options {
     /// exactly this many speakers; 0: find the count
     speakers: u64

@@ -1,0 +1,105 @@
+// Live speakers: sentences labelled as they come against running centroids, then everything clustered again.
+
+priv fn spk_at(ts: [dam.speakers.Turn], x: u64) -> u64 {
+    for t in ts {
+        if t.a <= x && x < t.b {
+            return t.speaker
+        }
+    }
+    0
+}
+
+test "live: new speakers start below the join cosine, the count stays under the cap" {
+    let d = dam.speakers.campp.DIM
+    let lv = dam.speakers.live.Live.new(dam.speakers.cluster.Options { speakers: 0, max_speakers: 2 })
+    // three orthogonal directions: each starts its own speaker until the cap of 2
+    for k in 0..3 {
+        let e: Vec<f32> = Vec.filled(d, 0.0f32)
+        e[k] = 1.0f32
+        let _ = lv.assign(e)
+    }
+    assert lv.speakers() == 2
+    let e: Vec<f32> = Vec.filled(d, 0.0f32)
+    e[0] = 0.9f32
+    e[1] = 0.1f32
+    assert lv.assign(e) == 1
+}
+
+test "live: a window under 1 s never starts a speaker" {
+    let d = dam.speakers.campp.DIM
+    let lv = dam.speakers.live.Live.new(dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 })
+    let e: Vec<f32> = Vec.filled(d, 0.0f32)
+    e[0] = 1.0f32
+    // the first, short: speaker 1 without a centroid
+    assert lv.assign_short(e) == 1
+    assert lv.speakers() == 0
+    let f: Vec<f32> = Vec.filled(d, 0.0f32)
+    f[1] = 1.0f32
+    assert lv.assign(f) == 1
+    // short and far from everyone: still the nearest speaker
+    assert lv.assign_short(e) == 1
+    assert lv.speakers() == 1
+}
+
+@timeout(ms: 600000)
+test "live: a two-speaker splice, sentence by sentence, ends where file mode does" {
+    provide { std.sys.Host } {
+        provide { dam.num.Libm } {
+            provide { std.tasks.PoolTasks } {
+                let a = dam.speakers.gold.read_f32("research/diar/gold/clip-uae.pcm.f32")
+                let b = dam.speakers.gold.read_f32("research/diar/gold/clip-curly.pcm.f32")
+                let mb = std.sys.Fs.read("models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx") catch {
+                    std.sys.IoError { .. } => [],
+                }
+                if a.is_empty() || b.is_empty() || mb.is_empty() {
+                    return
+                }
+                let s = dam.speakers.load(mb) catch {
+                    dam.onnx.BadOnnx { .. } => return,
+                }
+                let x: Vec<f32> = []
+                for i in 0..112000 {
+                    x.push(a[i])
+                }
+                for v in b {
+                    x.push(v)
+                }
+                for i in 0..112000 {
+                    x.push(a[i])
+                }
+                let o = dam.speakers.cluster.Options { speakers: 0, max_speakers: 8 }
+                // "sentences" of 3.5 s, as live mode freezes them
+                let lv = dam.speakers.live.Live.new(o)
+                let prov: Vec<u64> = []
+                let at: u64 = 0
+                while at < x.len() {
+                    let e = std.num.min(at + 56000, x.len())
+                    prov.push(lv.add(s, x, dam.speakers.Span { a: at, b: e }))
+                    at = e
+                }
+                // provisional: the first and last sentences agree, the middle ones differ
+                assert prov[0] == prov[prov.len() - 1]
+                assert prov[3] != prov[0]
+                let fin = lv.finish(true)
+                let file = s.diarize(x, [dam.speakers.Span { a: 0, b: x.len() }], o)
+                // agreement every 10 ms, the labels paired by their first appearance
+                let same: u64 = 0
+                let all: u64 = 0
+                let p = 0u64
+                while p < x.len() {
+                    let u = spk_at(fin, p)
+                    let v = spk_at(file, p)
+                    if u > 0 && v > 0 {
+                        all += 1
+                        if u == v {
+                            same += 1
+                        }
+                    }
+                    p += 160
+                }
+                let _ = dbg("live vs file mode: ${same} of ${all} 10 ms steps agree")
+                assert same * 100 >= all * 95
+            }
+        }
+    }
+}

@@ -190,15 +190,53 @@ pub fn turns(wins: [Span], labels: [u64]) -> Vec<Turn> {
     out
 }
 
-/// Speaker turns of `audio` from its speech segments (sample ranges, time order).
+/// One-window flips smoothed away: a turn no longer than one window hop (0.75 s, the stage's time resolution:
+/// one window's worth of evidence) between two turns of the same other speaker takes their speaker, and touching
+/// turns of one speaker merge. Speakers are numbered again by first appearance.
+pub fn smooth(ts: [Turn]) -> Vec<Turn> {
+    let lab: Vec<u64> = []
+    for i in 0..ts.len() {
+        let t = ts[i]
+        let s = t.speaker
+        if i > 0 && i + 1 < ts.len() && t.b - t.a <= HOP && ts[i - 1].speaker == ts[i + 1].speaker && ts[i - 1].speaker != s {
+            s = ts[i - 1].speaker
+        }
+        lab.push(s)
+    }
+    let out: Vec<Turn> = []
+    let ids: Map<u64, u64> = Map.new()
+    for i in 0..ts.len() {
+        if !ids.contains(lab[i]) {
+            ids.insert(lab[i], ids.len() + 1)
+        }
+        let spk = ids.lookup(lab[i]) ?? 1
+        if !out.is_empty() {
+            let l = out.len() - 1
+            if out[l].speaker == spk && ts[i].a <= out[l].b {
+                out[l].b = std.num.max(out[l].b, ts[i].b)
+                continue
+            }
+        }
+        out.push(Turn { a: ts[i].a, b: ts[i].b, speaker: spk })
+    }
+    out
+}
+
+/// Speaker turns of `audio` from its speech segments (sample ranges, time order), smoothed.
 pub fn Speakers.diarize(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options) -> Vec<Turn> needs { dam.num.Libm, std.tasks.Tasks } {
+    s.diarize_with(audio, segs, o, true)
+}
+
+/// `diarize`, with the smoothing on or off.
+pub fn Speakers.diarize_with(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options, smoothing: bool) -> Vec<Turn> needs { dam.num.Libm, std.tasks.Tasks } {
     let wins = windows(join(segs))
     if wins.is_empty() {
         return []
     }
     let e = s.embed(audio, wins)
     let lab = dam.speakers.cluster.cluster(e, wins.len(), o)
-    turns(wins, lab)
+    let t = turns(wins, lab)
+    if smoothing { smooth(t) } else { t }
 }
 
 /// The speaker of each word (spans in ms, time order) from the turns (samples): the turn holding the word's
