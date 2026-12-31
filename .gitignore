@@ -1,0 +1,12 @@
+# local only: toolchain, models, builds, test audio, research, teaser
+.toolchain/
+models/
+bin/
+testdata/
+bench-out/
+research/
+media/
+*.tzf
+*.wav
+*.onnx
+.DS_Store
