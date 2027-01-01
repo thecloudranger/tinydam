@@ -40,7 +40,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--beam N] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -170,6 +170,8 @@ priv struct LiveOpts {
     cpu: bool
     /// `--f32`: the CPU's products in f32 (else TinyASR's integer path)
     f32: bool
+    /// beam width of the full-context passes (`--beam`; 1: greedy)
+    beam: u64
     /// `--speakers` ("" off), `--no-smooth`, `--speaker-model`
     speakers: str
     smoothing: bool
@@ -281,6 +283,7 @@ priv fn live(model_path: str, lang: str, vad_model: str, o: LiveOpts) -> u8 need
             return 1
         }
     }
+    model.beam = o.beam
     let k = model.lang(lang) catch {
         dam.asr.BadLang { what } => {
             std.sys.Stdio.eprintln("tinydam: $what")
@@ -435,7 +438,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let speaker_model = ""
     let smoothing = true
     let batch = BATCH
-    let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false, f32: false, speakers: "", smoothing: true, speaker_model: "" }
+    let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false, f32: false, beam: 1, speakers: "", smoothing: true, speaker_model: "" }
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--wav" && i + 1 < args.len() {
@@ -611,6 +614,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         lo.speakers = speakers.clone()
         lo.smoothing = smoothing
         lo.speaker_model = speaker_model.clone()
+        lo.beam = beam
         return live(pos[1], lang, vad_model, lo)?
     }
     if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare" || cmd == "stream-tokens" || cmd == "gpu-lanes") || lang.is_empty() {

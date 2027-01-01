@@ -461,6 +461,228 @@ const CHAINS: u64 = 8
 /// Frames of audio per chain (60 s): shorter recordings get fewer.
 const CHAIN_FRAMES: u64 = 1500
 
+/// A piece encoded on the GPU, waiting for its decoding on the CPU.
+priv struct Job {
+    c: u64
+    key: u64
+    plan: dam.file.Plan
+    map: Vec<u64>
+    epv: Vec<f32>
+}
+
+/// What the GPU side and the decoding tasks share: each chain's next piece start and whether it waits for the GPU
+/// (0), is on it (1), is being decoded (2) or has stopped (3); the encoded pieces waiting; the pieces decoded.
+priv struct Pipe {
+    state: Vec<u64>
+    open0: Vec<u64>
+    ctx: Vec<u64>
+    queue: Vec<Job>
+    out: Vec<Decoded>
+}
+
+/// Whether every chain has stopped and nothing waits.
+priv fn Pipe.finished(p: Pipe) -> bool {
+    if !p.queue.is_empty() {
+        return false
+    }
+    for s in p.state {
+        if s != 3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Chains on the GPU with their decoding off the GPU's turn (for a slow decoding: beam search): the GPU side takes
+/// up to MAX lanes of chains that wait, encodes them, and queues them; the other tasks decode from the queue, one
+/// piece each, and hand the chain its next start. The GPU never waits for a decoding to finish, and every thread
+/// decodes. Same pieces, so the same words, as `gpu_chains`.
+priv fn Model.gpu_pipe(m: Model, a: u64, b: u64, first: u64, vf: [bool], x: [f32], lang: u64, opts: GpuOpts, seen: std.sync.Mutex<Set<u64>>) -> (Vec<Decoded>, Times) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+    let th = std.num.max(std.tasks.Tasks.width(), 2)
+    let nch = std.num.clamp((b - a) / CHAIN_FRAMES, 1, th + 4)
+    if opts.chains > 0 {
+        nch = std.num.min(opts.chains, 64)
+    }
+    let starts = chain_starts(vf, a, b, nch)
+    starts[0] = first
+    nch = starts.len()
+    let st: Vec<u64> = Vec.filled(nch, 0)
+    let cx: Vec<u64> = Vec.filled(nch, 0)
+    let starts3 = starts.clone()
+    let pipe = std.sync.Mutex.new(Pipe { state: st, open0: starts, ctx: cx, queue: [], out: [] })
+    let li = m.langs[lang]
+    let jd = m.gpu[0].joiner_dim()
+    let idle = std.tasks.CancelSource.new()
+    let tok = idle.token()
+    let ws: Vec<u64> = []
+    for w in 0..th {
+        ws.push(w)
+    }
+    let tms = std.tasks.par_map(ws, { w =>
+        let tm = Times.new()
+        if w == 0 {
+            // the GPU side
+            let lanes = std.num.min(CHAINS, nch)
+            let zb = dam.gpu.Buf { h: 0, n: 0 }
+            let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+            let runs: Vec<dam.gencoder.Run> = []
+            let lc: Vec<Chain> = []
+            for _ in 0..lanes {
+                let r = dam.gencoder.Run.new(m.ks[0])
+                r.mma = opts.mma
+                r.direct = opts.direct
+                runs.push(r)
+                lc.push(Chain { open0: 0, ctx: 0, live: true, busy: false, plan: p0, map: [], ep: zb, enc: zb, fb: zb, te: 0, epv: [] })
+            }
+            let claimed: Vec<u64> = []
+            for g in starts3 {
+                claimed.push(g)
+            }
+            while true {
+                // chains waiting for the GPU, a lane each
+                let (mine, starts2, done) = pipe.with { mut p =>
+                    let cs: Vec<u64> = []
+                    let gs: Vec<(u64, u64)> = []
+                    for c in 0..p.state.len() {
+                        if p.state[c] == 0 && cs.len() < lanes {
+                            p.state[c] = 1
+                            cs.push(c)
+                            gs.push((p.open0[c], p.ctx[c]))
+                        }
+                    }
+                    (cs, gs, p.finished())
+                }
+                if done {
+                    break
+                }
+                if mine.is_empty() {
+                    let _ = tok.wait_timeout(300_000)
+                    continue
+                }
+                for l in 0..mine.len() {
+                    let (o, q) = starts2[l]
+                    lc[l].open0 = o
+                    lc[l].ctx = q
+                    lc[l].live = true
+                    lc[l].busy = false
+                    m.launch(mut lc[l], l, mut runs[l], vf, x, lang, seen, mut tm)
+                }
+                for l in 0..mine.len() {
+                    m.collect(mut lc[l], l, mut runs[l], mut tm)
+                }
+                let jobs: Vec<Job> = []
+                let stops: Vec<u64> = []
+                for l in 0..mine.len() {
+                    if lc[l].busy {
+                        jobs.push(Job { c: mine[l], key: state_key(lc[l].open0, lc[l].ctx), plan: lc[l].plan, map: lc[l].map.clone(), epv: if lc[l].te == 0 { [] } else { lc[l].epv.clone() } })
+                    } else {
+                        stops.push(mine[l])
+                    }
+                }
+                for l in 0..mine.len() {
+                    if lc[l].busy {
+                        claimed.push(lc[l].open0)
+                    }
+                }
+                pipe.with { mut p =>
+                    for j in move jobs {
+                        p.state[j.c] = 2
+                        p.queue.push(move j)
+                    }
+                    // a stopped chain starts again halfway into the longest stretch no chain has reached yet
+                    for c in stops {
+                        p.state[c] = 3
+                        let best: u64 = 0
+                        let bf: u64 = 0
+                        for r in 0..p.state.len() {
+                            if p.state[r] != 3 {
+                                let f = p.open0[r]
+                                let nx = b
+                                for g in claimed {
+                                    if g > f && g < nx {
+                                        nx = g
+                                    }
+                                }
+                                if nx - f > best {
+                                    best = nx - f
+                                    bf = f
+                                }
+                            }
+                        }
+                        if best >= 2 * CHAIN_FRAMES {
+                            let g = bf + best / 2
+                            while g < bf + best && vf[g] {
+                                g += 1
+                            }
+                            if g < bf + best {
+                                p.open0[c] = g
+                                p.ctx[c] = 0
+                                p.state[c] = 0
+                                claimed.push(g)
+                            }
+                        }
+                    }
+                }
+            }
+            for r in runs {
+                r.close()
+            }
+        } else {
+            // a decoding task
+            while true {
+                let (job, done) = pipe.with { mut p =>
+                    if p.queue.is_empty() {
+                        let none: Vec<Job> = []
+                        (none, p.finished())
+                    } else {
+                        let q = std.mem.take(mut p.queue)
+                        let one: Vec<Job> = []
+                        for jb in move q {
+                            if one.is_empty() {
+                                one.push(move jb)
+                            } else {
+                                p.queue.push(move jb)
+                            }
+                        }
+                        (one, false)
+                    }
+                }
+                if done {
+                    break
+                }
+                if job.is_empty() {
+                    let _ = tok.wait_timeout(300_000)
+                    continue
+                }
+                let j = job[0]
+                let s1 = std.perf.now_ns()
+                let toks = dam.file.remap(m.decode_ep(j.epv, j.epv.len() / jd, lang), j.map)
+                tm.decode += std.perf.now_ns() - s1
+                let (o, q) = dam.file.next_state(j.plan, toks, m.pieces, li)
+                if opts.trace {
+                    std.sys.Stdio.eprintln("chain ${j.c}: ${j.plan.open0} -> $o $q")
+                }
+                let k = j.key
+                pipe.with { mut p =>
+                    p.out.push(Decoded { key: k, toks })
+                    p.open0[j.c] = o
+                    p.ctx[j.c] = q
+                    p.state[j.c] = 0
+                    tm.batches += 1
+                }
+            }
+        }
+        tm
+    })
+    std.tasks.CancelSource.close(move idle)
+    let tm = Times.new()
+    for t in tms {
+        tm.add(t)
+    }
+    let p = std.sync.Mutex.into_inner(move pipe)
+    (p.out, tm)
+}
+
 /// A piece's tokens into the memo.
 priv fn keep(mut memo: Map<u64, Vec<dam.decoder.Token>>, move p: Decoded, trace: bool) needs { std.sys.Stdio } {
     if trace {
@@ -771,7 +993,7 @@ pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu
             keep(mut memo, move p, opts.trace)
         }
     } else if opts.cpu_lanes == 0 || m.cpu.is_empty() || m.q8 {
-        let (got, gt) = m.gpu_chains(0, nf, opts.start, vf, x, lang, opts, seen)
+        let (got, gt) = if m.beam > 1 { m.gpu_pipe(0, nf, opts.start, vf, x, lang, opts, seen) } else { m.gpu_chains(0, nf, opts.start, vf, x, lang, opts, seen) }
         tm.add(gt)
         for p in move got {
             keep(mut memo, move p, opts.trace)

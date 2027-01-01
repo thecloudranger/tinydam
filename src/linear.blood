@@ -66,7 +66,36 @@ pub fn Linear.run(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { dam.q8.Kern, 
     if l.q.get_view(0) is .Some(qw) {
         return qw.apply(x, m)
     }
-    l.apply_k(x, m)
+    let np = (l.n + NR - 1) / NR
+    let th = std.tasks.Tasks.width()
+    if th < 2 || m < 2 || m > 8 || l.n * l.k * m < 1_048_576 || np < 8 {
+        return l.apply_k(x, m)
+    }
+    // few rows, a big matrix (the joiner's output in a beam search): groups of panels side by side
+    let ng = std.num.min(4, np / 2)
+    let gs: Vec<u64> = []
+    for g in 0..ng {
+        gs.push(g)
+    }
+    let parts = std.tasks.par_map(gs, { g =>
+        let jp0 = g * np / ng
+        let jp1 = (g + 1) * np / ng
+        let o: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
+        l.panels_into_k(x, m, jp0, jp1, mut o)
+        o
+    })
+    let out: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
+    for g in 0..ng {
+        let c0 = (g * np / ng) * NR
+        let c1 = std.num.min(((g + 1) * np / ng) * NR, l.n)
+        let o = parts[g]
+        for r in 0..m {
+            for c in c0..c1 {
+                out[r * l.n + c] = o[r * l.n + c]
+            }
+        }
+    }
+    out
 }
 
 /// The 16 starting values of panel jp: the bias (0 past n or without one).
@@ -331,22 +360,15 @@ pub fn Linear.panels_into(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut o
 pub fn Linear.panels_into_k(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut out: [f32]) needs { dam.q8.Kern } {
     let k = l.k
     let scratch: Vec<f32> = if l.quantf && m > 8 { Vec.filled(k * NR, 0.0f32) } else { [] }
-    // one row (the decoder's steps): four whole panels at a time
-    let start = jp0
-    if m == 1 {
-        while start + 4 <= jp1 && (start + 4) * NR <= l.n {
-            row_panels4(l, x, start, mut out, l.quantf)
-            start += 4
-        }
-    }
-    for jp in start..jp1 {
+    // (row_panels4's four panels side by side are the same chains as one panel at a time)
+    for jp in jp0..jp1 {
         let init = panel_init(l, jp)
         let j0 = jp * NR
         let cols = std.num.min(NR, l.n - j0)
         if !l.quantf {
             panel_rows_k(x, k, l.w, jp * k * NR, init, mut out, l.n, j0, cols, 0, m)
         } else if m <= 8 {
-            panel_rows_q8(l, x, jp, init, mut out, 0, m)
+            dam.q8.Kern.panel_q8(x, k, l.w, jp * k * NR, l.s, j0, init, mut out, l.n, cols, 0, m)
         } else {
             let base = jp * k * NR
             for p in 0..k {
@@ -470,6 +492,37 @@ pub fn attn_wv(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u6
         return dam.q8.attn_wv(a, m, k, b, n, stride, col0)
     }
     gemm_nn_k(a, m, k, b, n, stride, col0)
+}
+
+test "the C panels give panels_into's bits" {
+    provide { dam.q8.Kern } {
+        for (n, k) in [(16u64, 8u64), (64, 24), (77, 40)] {
+            let codes: Vec<f32> = []
+            for i in 0..n * k {
+                codes.push((i * 29 % 251).to_f32() - 125.0f32)
+            }
+            let sc: Vec<f32> = []
+            for j in 0..n {
+                sc.push(0.001f32 + j.to_f32() * 0.0003f32)
+            }
+            let bias: Vec<f32> = []
+            for j in 0..n {
+                bias.push(j.to_f32() * 0.01f32 - 0.3f32)
+            }
+            let l = Linear.from_codes(codes, sc, n, k, bias)
+            for m in [1u64, 2, 3, 8, 9] {
+                let x: Vec<f32> = []
+                for i in 0..m * k {
+                    x.push(((i * 37 % 101).to_f32() - 50.0f32) * 0.013f32)
+                }
+                let a = l.apply(x, m)
+                let b = l.apply_k(x, m)
+                for i in 0..m * n {
+                    assert a[i].to_bits() == b[i].to_bits()
+                }
+            }
+        }
+    }
 }
 
 test "the C f32 panel gives the Blood panel's bits" {

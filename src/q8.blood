@@ -17,6 +17,7 @@ pub shareable extern service Kern {
     fn max(x: [f32], from: u64, to: u64) -> f32 = "dam_q8_max"
     fn scale(mut x: [f32], from: u64, to: u64, s: f32) = "dam_q8_scale"
     fn panel(x: [f32], k: u64, w: [f32], base: u64, init: [f32], mut out: [f32], n: u64, j0: u64, cols: u64, r0: u64, r1: u64) = "dam_q8_panel"
+    fn panel_q8(x: [f32], k: u64, w: [f32], base: u64, s: [f32], j0: u64, init: [f32], mut out: [f32], n: u64, cols: u64, r0: u64, r1: u64) = "dam_q8_panel_q8"
     fn mul_add(mut y: [f32], yo: u64, a: [f32], ao: u64, b: [f32], bo: u64, n: u64) = "dam_q8_mul_add"
     fn pack(codes: [i8], n: u64, k: u64, int4: i32, mut w: [u8]) = "dam_q8_pack"
     fn quant(a: [f32], m: u64, k: u64, g: u64, mut q: [i8], mut s: [f32]) = "dam_q8_quant"

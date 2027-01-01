@@ -617,3 +617,63 @@ void dam_q8_panel(const float *x, size_t nx, uint64_t k, const float *w, size_t 
         memcpy(out + r * n + j0, tmp, cols * sizeof(float));
     }
 }
+
+// QuantF with few rows (kernels.rs `kernel_q8`): per column, sums of x * code from 0 over p = 0..k, then
+// out = fma(sum, scale, bias); rows r0..r1 of x, one 16-wide panel (w[base..]), columns j0..j0 + cols of out
+void dam_q8_panel_q8(const float *x, size_t nx, uint64_t k, const float *w, size_t nw, uint64_t base, const float *s,
+                     size_t ns, uint64_t j0, const float *init, size_t ni, float *out, size_t nout, uint64_t n,
+                     uint64_t cols, uint64_t r0, uint64_t r1) {
+    need(ni >= 16 && cols <= 16 && j0 + 16 <= ns && r1 * k <= nx && base + k * 16 <= nw &&
+         (r1 == 0 || (r1 - 1) * n + j0 + cols <= nout));
+    float32x4_t s0 = vld1q_f32(s + j0), s1 = vld1q_f32(s + j0 + 4), s2 = vld1q_f32(s + j0 + 8), s3 = vld1q_f32(s + j0 + 12);
+    float32x4_t i0 = vld1q_f32(init), i1 = vld1q_f32(init + 4), i2 = vld1q_f32(init + 8), i3 = vld1q_f32(init + 12);
+    const float *pw = w + base;
+    float tmp[16];
+    uint64_t r = r0;
+    for (; r + 2 <= r1; r += 2) {
+        float32x4_t z = vdupq_n_f32(0.0f);
+        float32x4_t a0 = z, a1 = z, a2 = z, a3 = z, b0 = z, b1 = z, b2 = z, b3 = z;
+        const float *xa = x + r * k, *xb = xa + k;
+        for (uint64_t p = 0; p < k; p++) {
+            const float *o = pw + p * 16;
+            float32x4_t w0 = vld1q_f32(o), w1 = vld1q_f32(o + 4), w2 = vld1q_f32(o + 8), w3 = vld1q_f32(o + 12);
+            float32x4_t va = vdupq_n_f32(xa[p]), vb = vdupq_n_f32(xb[p]);
+            a0 = vfmaq_f32(a0, va, w0);
+            a1 = vfmaq_f32(a1, va, w1);
+            a2 = vfmaq_f32(a2, va, w2);
+            a3 = vfmaq_f32(a3, va, w3);
+            b0 = vfmaq_f32(b0, vb, w0);
+            b1 = vfmaq_f32(b1, vb, w1);
+            b2 = vfmaq_f32(b2, vb, w2);
+            b3 = vfmaq_f32(b3, vb, w3);
+        }
+        vst1q_f32(tmp, vfmaq_f32(i0, a0, s0));
+        vst1q_f32(tmp + 4, vfmaq_f32(i1, a1, s1));
+        vst1q_f32(tmp + 8, vfmaq_f32(i2, a2, s2));
+        vst1q_f32(tmp + 12, vfmaq_f32(i3, a3, s3));
+        memcpy(out + r * n + j0, tmp, cols * sizeof(float));
+        vst1q_f32(tmp, vfmaq_f32(i0, b0, s0));
+        vst1q_f32(tmp + 4, vfmaq_f32(i1, b1, s1));
+        vst1q_f32(tmp + 8, vfmaq_f32(i2, b2, s2));
+        vst1q_f32(tmp + 12, vfmaq_f32(i3, b3, s3));
+        memcpy(out + (r + 1) * n + j0, tmp, cols * sizeof(float));
+    }
+    for (; r < r1; r++) {
+        float32x4_t z = vdupq_n_f32(0.0f);
+        float32x4_t a0 = z, a1 = z, a2 = z, a3 = z;
+        const float *xa = x + r * k;
+        for (uint64_t p = 0; p < k; p++) {
+            const float *o = pw + p * 16;
+            float32x4_t va = vdupq_n_f32(xa[p]);
+            a0 = vfmaq_f32(a0, va, vld1q_f32(o));
+            a1 = vfmaq_f32(a1, va, vld1q_f32(o + 4));
+            a2 = vfmaq_f32(a2, va, vld1q_f32(o + 8));
+            a3 = vfmaq_f32(a3, va, vld1q_f32(o + 12));
+        }
+        vst1q_f32(tmp, vfmaq_f32(i0, a0, s0));
+        vst1q_f32(tmp + 4, vfmaq_f32(i1, a1, s1));
+        vst1q_f32(tmp + 8, vfmaq_f32(i2, a2, s2));
+        vst1q_f32(tmp + 12, vfmaq_f32(i3, a3, s3));
+        memcpy(out + r * n + j0, tmp, cols * sizeof(float));
+    }
+}
