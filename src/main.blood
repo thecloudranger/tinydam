@@ -17,7 +17,8 @@
 ///     `[Speaker N]` paragraph per turn, VTT a `<v Speaker N>` tag, SRT a `Speaker N: ` prefix, and a cue break at every change. The
 ///     speaker model is 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx next to MODEL.tzf unless
 ///     `--speaker-model` says where. Off by default. A turn of one window hop (0.75 s) or less between two turns of
-///     one other speaker takes their speaker; `--no-smooth` keeps such flips.
+///     one other speaker takes their speaker, and a back-and-forth run of short turns whose speakers sound alike
+///     there gets one speaker (dam.speakers.settle); `--no-smooth` keeps both.
 ///   tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]
 ///     Speaker turns only (no transcript), as RTTM on stdout; MODEL.tzf gives only the VAD thresholds.
 ///   tinydam campp16 CAMPP.onnx OUT.campp16   (the CAM++ weights at 16 bits, about 14 MB; `--speaker-model` takes

@@ -11,7 +11,10 @@
 /// 3. The embeddings are clustered (dam.speakers.cluster).
 /// 4. Window labels become turns: same-speaker windows merge, and where windows of different speakers overlap the
 ///    boundary is the middle of the overlap. Turns never cover the silence between segments.
-/// 5. A word takes the speaker of the turn that holds its midpoint, or of the nearest turn when none does.
+/// 5. Smoothing (`smooth_runs`, off with `--no-smooth`): one-window flips go (`flips`), then back-and-forth runs of
+///    short turns whose speakers sound alike inside the run get one speaker (`settle`), then touching turns of one
+///    speaker merge (`merge`).
+/// 6. A word takes the speaker of the turn that holds its midpoint, or of the nearest turn when none does.
 namespace dam.speakers
 
 pub const WIN: u64 = 24000
@@ -193,36 +196,243 @@ pub fn turns(wins: [Span], labels: [u64]) -> Vec<Turn> {
     out
 }
 
-/// One-window flips smoothed away: a turn no longer than one window hop (0.75 s, the stage's time resolution:
-/// one window's worth of evidence) between two turns of the same other speaker takes their speaker, and touching
-/// turns of one speaker merge. Speakers are numbered again by first appearance.
-pub fn smooth(ts: [Turn]) -> Vec<Turn> {
-    let lab: Vec<u64> = []
+/// Back-and-forth runs (step 2 of the smoothing): turns shorter than 2.5 s ...
+const RUN_SHORT: u64 = 40000
+/// ... each starting within 1 s of the last one's end ...
+const RUN_GAP: u64 = 16000
+/// ... at least 3 of them, with the speaker changing at least twice ...
+const RUN_TURNS: u64 = 3
+/// ... holding the midpoints of at least 5 windows (a cluster of 4 or fewer is too little evidence, as in
+/// dam.speakers.cluster) ...
+const RUN_WINS: u64 = 5
+/// ... whose speakers sound alike there: the means of each speaker's windows inside the run have a cosine of at
+/// least 0.6 (for every pair of the run's speakers).
+/// Tuned on the 9 long test recordings (8 against TurboScribe, one corrected by hand from the video): the run with
+/// one speaker in the reference (an inserted 7 s podium clip) has 0.65; the others reach 0.57 (one speaker per
+/// TurboScribe) and 0.55 (a real quick exchange). Any value from 0.58 to 0.65 gives the same labels on that set.
+pub const RUN_COS: f64 = 0.6
+
+/// Step 1 of the smoothing: a turn no longer than one window hop (0.75 s, the stage's time resolution: one
+/// window's worth of evidence) between two turns of the same other speaker takes their speaker. Only labels
+/// change; no turns merge.
+pub fn flips(ts: [Turn]) -> Vec<Turn> {
+    let out: Vec<Turn> = []
     for i in 0..ts.len() {
         let t = ts[i]
         let s = t.speaker
         if i > 0 && i + 1 < ts.len() && t.b - t.a <= HOP && ts[i - 1].speaker == ts[i + 1].speaker && ts[i - 1].speaker != s {
             s = ts[i - 1].speaker
         }
-        lab.push(s)
+        out.push(Turn { a: t.a, b: t.b, speaker: s })
     }
-    let out: Vec<Turn> = []
-    let ids: Map<u64, u64> = Map.new()
-    for i in 0..ts.len() {
-        if !ids.contains(lab[i]) {
-            ids.insert(lab[i], ids.len() + 1)
+    out
+}
+
+/// Back-and-forth runs of the turns (time order), as index ranges [i, j): maximal stretches of turns each shorter
+/// than 2.5 s and starting within 1 s of the one before, at least 3 turns long, with at least two speaker changes.
+pub fn runs(ts: [Turn]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < ts.len() {
+        if ts[i].b - ts[i].a >= RUN_SHORT {
+            i += 1
+            continue
         }
-        let spk = ids.lookup(lab[i]) ?? 1
+        let j = i + 1
+        while j < ts.len() && ts[j].b - ts[j].a < RUN_SHORT && ts[j].a <= ts[j - 1].b + RUN_GAP {
+            j += 1
+        }
+        let ch: u64 = 0
+        for k in i + 1..j {
+            if ts[k].speaker != ts[k - 1].speaker {
+                ch += 1
+            }
+        }
+        if j - i >= RUN_TURNS && ch >= 2 {
+            out.push(Span { a: i, b: j })
+        }
+        i = j
+    }
+    out
+}
+
+priv fn unit(mut v: Vec<f64>) {
+    let s = 0.0
+    for x in v {
+        s += x * x
+    }
+    let nn = std.f64.sqrt(s)
+    if nn > 0.0 {
+        for i in 0..v.len() {
+            v[i] = v[i] / nn
+        }
+    }
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let s = 0.0
+    for t in 0..a.len() {
+        s += a[t] * b[t]
+    }
+    s
+}
+
+/// Step 2 of the smoothing, on turns after `flips` and `fuse`: each back-and-forth run (`runs`) whose speakers
+/// sound alike inside it (at least 5 window midpoints in the run, and a cosine of at least 0.6 between the means of each pair of its speakers'
+/// windows there) gets one speaker: of the run's speakers, the one whose centroid over the whole recording (the
+/// sum of its windows' embeddings) is nearest the sum of the run's windows (cosine; the lower label on a tie).
+/// A quick exchange between two voices keeps its turns: their windows do not sound alike. `wins` and `e` are the
+/// windows (time order) and their embeddings (n x DIM), `lab` the windows' labels (0-based; turn speaker - 1).
+/// Only labels change; no turns merge.
+pub fn settle(ts: [Turn], wins: [Span], e: [f32], lab: [u64]) -> Vec<Turn> {
+    let d = dam.speakers.campp.DIM
+    let out: Vec<Turn> = ts.to_vec()
+    let rs = runs(ts)
+    if rs.is_empty() {
+        return out
+    }
+    let k: u64 = 0
+    for l in lab {
+        k = std.num.max(k, l + 1)
+    }
+    let cents: Vec<Vec<f64>> = []
+    for _ in 0..k {
+        cents.push(Vec.filled(d, 0.0))
+    }
+    for i in 0..wins.len() {
+        for t in 0..d {
+            cents[lab[i]][t] = cents[lab[i]][t] + e[i * d + t].to_f64()
+        }
+    }
+    for j in 0..k {
+        unit(mut cents[j])
+    }
+    for r in rs {
+        // the sums of each turn speaker's windows in the run (by midpoint), and of all of them
+        let spk: Vec<u64> = []
+        let sums: Vec<Vec<f64>> = []
+        let all: Vec<f64> = Vec.filled(d, 0.0)
+        let nw: u64 = 0
+        let a = ts[r.a].a
+        let b = ts[r.b - 1].b
+        let q = r.a
+        for i in 0..wins.len() {
+            let mid = (wins[i].a + wins[i].b) / 2
+            if mid < a || mid >= b {
+                continue
+            }
+            while q < r.b && ts[q].b <= mid {
+                q += 1
+            }
+            if q >= r.b || ts[q].a > mid {
+                continue
+            }
+            let s = ts[q].speaker
+            let at = spk.len()
+            for x in 0..spk.len() {
+                if spk[x] == s {
+                    at = x
+                }
+            }
+            if at == spk.len() {
+                spk.push(s)
+                sums.push(Vec.filled(d, 0.0))
+            }
+            for t in 0..d {
+                let v = e[i * d + t].to_f64()
+                sums[at][t] = sums[at][t] + v
+                all[t] = all[t] + v
+            }
+            nw += 1
+        }
+        if nw < RUN_WINS {
+            continue
+        }
+        for x in 0..sums.len() {
+            unit(mut sums[x])
+        }
+        let alike = true
+        for x in 0..sums.len() {
+            for y in x + 1..sums.len() {
+                if dot(sums[x], sums[y]) < RUN_COS {
+                    alike = false
+                }
+            }
+        }
+        if !alike {
+            continue
+        }
+        let best: u64 = 0
+        let bs = std.f64.MIN
+        for x in r.a..r.b {
+            let s = ts[x].speaker
+            if s == 0 || s > k {
+                continue
+            }
+            let c = dot(all, cents[s - 1])
+            if c > bs || (c == bs && s < best) {
+                bs = c
+                best = s
+            }
+        }
+        if best == 0 {
+            continue
+        }
+        for x in r.a..r.b {
+            out[x].speaker = best
+        }
+    }
+    out
+}
+
+/// Touching turns of one speaker merge; labels stay as they are.
+pub fn fuse(ts: [Turn]) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    for t in ts {
         if !out.is_empty() {
             let l = out.len() - 1
-            if out[l].speaker == spk && ts[i].a <= out[l].b {
-                out[l].b = std.num.max(out[l].b, ts[i].b)
+            if out[l].speaker == t.speaker && t.a <= out[l].b {
+                out[l].b = std.num.max(out[l].b, t.b)
                 continue
             }
         }
-        out.push(Turn { a: ts[i].a, b: ts[i].b, speaker: spk })
+        out.push(t)
     }
     out
+}
+
+/// Touching turns of one speaker merge, and speakers are numbered again by first appearance.
+pub fn merge(ts: [Turn]) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    let ids: Map<u64, u64> = Map.new()
+    for t in ts {
+        if !ids.contains(t.speaker) {
+            ids.insert(t.speaker, ids.len() + 1)
+        }
+        let spk = ids.lookup(t.speaker) ?? 1
+        if !out.is_empty() {
+            let l = out.len() - 1
+            if out[l].speaker == spk && t.a <= out[l].b {
+                out[l].b = std.num.max(out[l].b, t.b)
+                continue
+            }
+        }
+        out.push(Turn { a: t.a, b: t.b, speaker: spk })
+    }
+    out
+}
+
+/// One-window flips smoothed away (`flips`), then touching turns of one speaker merge (`merge`). Without the
+/// windows' embeddings this is all the smoothing there is; `smooth_runs` adds the back-and-forth runs.
+pub fn smooth(ts: [Turn]) -> Vec<Turn> {
+    merge(flips(ts))
+}
+
+/// The whole smoothing of the turns made from `wins` and their labels `lab` (embeddings `e`): one-window flips
+/// (`flips`), touching turns of one speaker merge (`fuse`, so a short piece of a long turn is not a short turn),
+/// back-and-forth runs (`settle`), then touching turns merge again and speakers are numbered (`merge`).
+pub fn smooth_runs(ts: [Turn], wins: [Span], e: [f32], lab: [u64]) -> Vec<Turn> {
+    merge(settle(fuse(flips(ts)), wins, e, lab))
 }
 
 /// Speaker turns of `audio` from its speech segments (sample ranges, time order), smoothed.
@@ -239,7 +449,7 @@ pub fn Speakers.diarize_with(s: Speakers, audio: [f32], segs: [Span], o: dam.spe
     let e = s.embed(audio, wins)
     let lab = dam.speakers.cluster.cluster(e, wins.len(), o)
     let t = turns(wins, lab)
-    if smoothing { smooth(t) } else { t }
+    if smoothing { smooth_runs(t, wins, e, lab) } else { t }
 }
 
 /// The speaker of each word (spans in ms, time order) from the turns (samples): the turn holding the word's

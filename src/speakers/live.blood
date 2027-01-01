@@ -120,5 +120,5 @@ pub fn Live.finish(lv: Live, smoothing: bool) -> Vec<dam.speakers.Turn> needs { 
     }
     let lab = dam.speakers.cluster.cluster(lv.embs, lv.wins.len(), lv.o)
     let t = dam.speakers.turns(lv.wins, lab)
-    if smoothing { dam.speakers.smooth(t) } else { t }
+    if smoothing { dam.speakers.smooth_runs(t, lv.wins, lv.embs, lab) } else { t }
 }

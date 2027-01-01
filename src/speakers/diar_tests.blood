@@ -135,3 +135,109 @@ test "smoothing: a turn of one hop or less between two turns of one speaker join
     let v = dam.speakers.smooth([tn(0.0, 0.5, 2), tn(0.5, 5.0, 1), tn(5.0, 5.5, 3), tn(5.5, 9.0, 2)])
     assert v.len() == 4 && v[0].speaker == v[3].speaker && v[2].speaker == 3
 }
+
+test "back-and-forth runs: 3 or more short turns close together, the speaker changing at least twice" {
+    // 1 | 2 1 2 (short, touching) | 1 long
+    let r = dam.speakers.runs([tn(0.0, 10.0, 1), tn(10.0, 12.0, 2), tn(12.0, 14.0, 1), tn(14.0, 16.4, 2), tn(16.4, 30.0, 1)])
+    assert r.len() == 1 && r[0].a == 1 && r[0].b == 4
+    // one change only (2 2 1), or only two short turns: no run
+    assert dam.speakers.runs([tn(0.0, 10.0, 1), tn(10.0, 12.0, 2), tn(12.0, 14.0, 2), tn(14.0, 16.0, 1), tn(16.0, 30.0, 1)]).is_empty()
+    assert dam.speakers.runs([tn(0.0, 10.0, 1), tn(10.0, 12.0, 2), tn(12.0, 14.0, 1), tn(14.0, 30.0, 2)]).is_empty()
+    // a turn of 2.5 s or more, or a pause over 1 s, ends a run
+    assert dam.speakers.runs([tn(0.0, 2.0, 1), tn(2.0, 4.5, 2), tn(4.5, 6.0, 1), tn(6.0, 8.0, 2)]).is_empty()
+    assert dam.speakers.runs([tn(0.0, 2.0, 1), tn(2.0, 4.0, 2), tn(5.1, 6.0, 1), tn(6.0, 8.0, 2)]).is_empty()
+    let p = dam.speakers.runs([tn(0.0, 2.0, 1), tn(2.9, 4.0, 2), tn(4.5, 6.0, 1), tn(6.0, 8.0, 2)])
+    assert p.len() == 1 && p[0].a == 0 && p[0].b == 4
+}
+
+/// Windows over 0..30 s, turns 1 [0, 10) | 2 1 2 1 of 2 s each in [10, 18) | 2 [18, 30), the windows' labels from
+/// the turn at their midpoint, and embeddings: speaker 1 along axis 0, speaker 2 along axis 1 outside [10, 18);
+/// inside it speaker 1 along axis 0 and speaker 2 along `inner` (axis 0 plus `mix` of axis 1).
+priv fn run_case(mix: f32, cut: f64) -> (Vec<dam.speakers.Turn>, Vec<dam.speakers.Span>, Vec<f32>, Vec<u64>) {
+    let d = dam.speakers.campp.DIM
+    let ts: Vec<dam.speakers.Turn> = [tn(0.0, 10.0, 1), tn(10.0, 12.0, 2), tn(12.0, 14.0, 1), tn(14.0, 16.0, 2), tn(16.0, cut, 1), tn(cut, 30.0, 2)]
+    let ws = dam.speakers.windows([sp(0.0, 30.0)])
+    let e: Vec<f32> = []
+    let lab: Vec<u64> = []
+    for w in ws {
+        let mid = (w.a + w.b) / 2
+        let s: u64 = 1
+        for t in ts {
+            if t.a <= mid && mid < t.b {
+                s = t.speaker
+            }
+        }
+        lab.push(s - 1)
+        let v: Vec<f32> = Vec.filled(d, 0.0f32)
+        let inside = mid >= 160000 && mid < 288000
+        if s == 1 {
+            v[0] = 1.0f32
+        } else if inside {
+            v[0] = 1.0f32
+            v[1] = mix
+        } else {
+            v[1] = 1.0f32
+        }
+        let nn = std.f64.sqrt(v[0].to_f64() * v[0].to_f64() + v[1].to_f64() * v[1].to_f64())
+        v[0] = (v[0].to_f64() / nn).to_f32()
+        v[1] = (v[1].to_f64() / nn).to_f32()
+        for x in v {
+            e.push(x)
+        }
+    }
+    (ts, ws, e, lab)
+}
+
+test "back-and-forth smoothing: a run whose speakers sound alike takes the speaker nearest its windows" {
+    let (ts, ws, e, lab) = run_case(0.3f32, 18.0)
+    let s = dam.speakers.settle(ts, ws, e, lab)
+    assert s.len() == 6
+    for i in 1..5 {
+        assert s[i].speaker == 1
+    }
+    assert s[5].speaker == 2
+    let m = dam.speakers.smooth_runs(ts, ws, e, lab)
+    assert m.len() == 2
+    assert m[0].speaker == 1 && m[0].a == 0 && m[0].b == 288000
+    assert m[1].speaker == 2 && m[1].a == 288000
+}
+
+test "back-and-forth smoothing: a quick exchange between two voices keeps its turns" {
+    // speaker 2's windows in the run along axis 0 + 3 x axis 1: cosine 0.32 with speaker 1's
+    let (ts, ws, e, lab) = run_case(3.0f32, 18.0)
+    let s = dam.speakers.settle(ts, ws, e, lab)
+    assert s[1].speaker == 2 && s[2].speaker == 1 && s[3].speaker == 2 && s[4].speaker == 1
+    assert dam.speakers.smooth_runs(ts, ws, e, lab).len() == 6
+}
+
+test "back-and-forth smoothing: a run with under 5 window midpoints stays" {
+    // the same run squeezed into [10, 13.5): 4 window midpoints
+    let d = dam.speakers.campp.DIM
+    let ts: Vec<dam.speakers.Turn> = [tn(0.0, 10.0, 1), tn(10.0, 11.0, 2), tn(11.0, 12.0, 1), tn(12.0, 13.0, 2), tn(13.0, 13.5, 1), tn(13.5, 30.0, 2)]
+    let ws = dam.speakers.windows([sp(0.0, 30.0)])
+    let e: Vec<f32> = []
+    let lab: Vec<u64> = []
+    for w in ws {
+        let mid = (w.a + w.b) / 2
+        let s: u64 = 1
+        for t in ts {
+            if t.a <= mid && mid < t.b {
+                s = t.speaker
+            }
+        }
+        lab.push(s - 1)
+        for t in 0..d {
+            e.push(if t == 0 { 1.0f32 } else { 0.0f32 })
+        }
+    }
+    let s = dam.speakers.settle(ts, ws, e, lab)
+    assert s[1].speaker == 2 && s[3].speaker == 2
+    // one more midpoint (to 14.2 s: 5) and the same voice everywhere: one speaker
+    let t2: Vec<dam.speakers.Turn> = [tn(0.0, 10.0, 1), tn(10.0, 11.0, 2), tn(11.0, 12.0, 1), tn(12.0, 13.0, 2), tn(13.0, 14.2, 1), tn(14.2, 30.0, 2)]
+    let s2 = dam.speakers.settle(t2, ws, e, lab)
+    assert s2[1].speaker == 1 && s2[3].speaker == 1
+    // a short piece touching a long turn of its speaker is part of that turn, not of a run
+    let t3: Vec<dam.speakers.Turn> = [tn(0.0, 10.0, 1), tn(10.0, 11.0, 1), tn(11.0, 12.0, 2), tn(12.0, 13.0, 1), tn(13.0, 30.0, 2)]
+    let m3 = dam.speakers.smooth_runs(t3, ws, e, lab)
+    assert m3.len() == 4 && m3[0].b == 176000 && m3[1].speaker == 2
+}
