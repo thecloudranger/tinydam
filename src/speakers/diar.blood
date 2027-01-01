@@ -207,9 +207,9 @@ const RUN_TURNS: u64 = 3
 const RUN_WINS: u64 = 5
 /// ... whose speakers sound alike there: the means of each speaker's windows inside the run have a cosine of at
 /// least 0.6 (for every pair of the run's speakers).
-/// Tuned on the 9 long test recordings (8 against TurboScribe, one corrected by hand from the video): the run with
-/// one speaker in the reference (an inserted 7 s podium clip) has 0.65; the others reach 0.57 (one speaker per
-/// TurboScribe) and 0.55 (a real quick exchange). Any value from 0.58 to 0.65 gives the same labels on that set.
+/// Tuned on long test recordings against reference transcripts: a run with one speaker in the reference (an inserted
+/// 7 s podium clip) has 0.65; runs with two real speakers reach 0.57 and 0.55 (a quick exchange). Any value from
+/// 0.58 to 0.65 gives the same labels there.
 pub const RUN_COS: f64 = 0.6
 
 /// Step 1 of the smoothing: a turn no longer than one window hop (0.75 s, the stage's time resolution: one

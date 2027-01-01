@@ -75,7 +75,7 @@ class Engine {
 
 const wasm = fs.readFileSync(opt.wasm);
 const mt = opt.mt ? fs.readFileSync(opt.mt) : null;
-const helper = fs.readFileSync(opt.helper || path.join(here, "../../../pandan-hams/site/engine/helper.js"), "utf8");
+const helper = fs.readFileSync(opt.helper || path.join(here, "../../site/engine/helper.js"), "utf8");
 const model = fs.readFileSync(opt.model), vad = fs.readFileSync(opt.vad);
 
 const fix2 = (v) => v.toFixed(2);

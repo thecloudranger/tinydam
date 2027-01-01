@@ -2,7 +2,7 @@
 
     python3 scripts/diar/score.py REF HYP.rttm [--min-speaker SECS] [--collar SECS] [--top N] [--json]
 
-REF is an RTTM file, or a TurboScribe transcript (.txt) whose turns start with lines like
+REF is an RTTM file, or a Whisper-style speaker transcript (.txt) whose turns start with lines like
 `[Speaker 2] (1:47 - 2:06)` or `[Speaker 1] (1:02:03 - 1:02:10)`. HYP is RTTM (tinydam diarize).
 
 Reported:
@@ -13,7 +13,7 @@ Reported:
 - Speaker change precision / recall: a change is the midpoint between two consecutive turns of different speakers
   (consecutive turns of one speaker are merged first); a hypothesis change matches an unmatched reference change
   within +/- 1 s.
-- Speaker counts. Reference speakers with less than --min-speaker seconds in total (default 30 for TurboScribe, 0
+- Speaker counts. Reference speakers with less than --min-speaker seconds in total (default 30 for .txt transcripts, 0
   for RTTM) are strays: their time is left out of scoring and they are not counted.
 - Interruption zones, a proxy for crosstalk: +/- 2 s around reference changes with under 0.5 s between the turns;
   their share of the scored speech and of the confusion.
@@ -46,14 +46,14 @@ def hms(s):
     return float(v)
 
 
-TURBO = re.compile(r"^\[Speaker (\d+)\]\s*\(([\d:]+)\s*-\s*([\d:]+)\)")
+STAMP = re.compile(r"^\[Speaker (\d+)\]\s*\(([\d:]+)\s*-\s*([\d:]+)\)")
 
 
-def read_turbo(path):
+def read_stamped(path):
     turns = []
     with open(path, encoding="utf-8") as f:
         for line in f:
-            m = TURBO.match(line.strip())
+            m = STAMP.match(line.strip())
             if m:
                 a, b = hms(m.group(2)), hms(m.group(3))
                 if b > a:
@@ -281,10 +281,10 @@ def main(argv):
     if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    turbo = not args[0].endswith(".rttm")
-    ref = read_turbo(args[0]) if turbo else read_rttm(args[0])
+    stamped = not args[0].endswith(".rttm")
+    ref = read_stamped(args[0]) if stamped else read_rttm(args[0])
     hyp = read_rttm(args[1])
-    ms = float(opts.get("min-speaker", 30.0 if turbo else 0.0))
+    ms = float(opts.get("min-speaker", 30.0 if stamped else 0.0))
     r = score(ref, hyp, ms, float(opts.get("collar", 0.25)), int(opts.get("top", 8)))
     if opts.get("json"):
         print(json.dumps(r, ensure_ascii=False))

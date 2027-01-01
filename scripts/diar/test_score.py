@@ -31,7 +31,7 @@ def run():
     # a stray reference speaker under the threshold is left out
     r = score.score(REF + [(40.0, 45.0, "C")], [(0.0, 10.0, "x"), (10.0, 20.0, "y"), (20.0, 30.0, "x")], 30.0 - 25.0 + 1.0, 0.25, 4)
     assert r["ref_strays"] == 1 and close(r["der"], 0.0), r
-    # TurboScribe stamps
+    # transcript time stamps
     assert score.hms("1:02:03") == 3723.0 and score.hms("2:06") == 126.0
     print("score.py: ok")
 
