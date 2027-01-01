@@ -4,7 +4,7 @@
 namespace dam.text
 
 /// The model's end-of-utterance token (text.rs `EOU_TOKEN`): not text.
-const EOU_TOKEN: u64 = 12
+pub const EOU_TOKEN: u64 = 12
 
 /// How a language is written (only what phase 1 uses).
 pub struct Lang {

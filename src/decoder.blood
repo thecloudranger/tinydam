@@ -1194,3 +1194,88 @@ test "RNN-T greedy: at most MAX_SYMBOLS tokens a frame, none on blank" {
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------- confidence (--mix)
+
+/// Greedy decoding with its confidence (for `--mix`): the tokens as `greedy_ep` gives them, the sum over every
+/// decision of the greedy path of its log-probability (tokens and blanks, log-softmax over the language's rows; with
+/// TDT also the chosen duration's), the sum of the emitted tokens' log-probabilities alone, and each token's.
+pub struct Scored {
+    toks: Vec<Token>
+    path: f32
+    tokp: f32
+    lp: Vec<f32>
+}
+
+pub fn Decoder.greedy_scored(dc: Decoder, ep: [f32], t: u64, lang: u64) -> Scored needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
+    let st = dc.start(lang)
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let toks: Vec<Token> = []
+    let path = 0.0f32
+    let tokp = 0.0f32
+    let lp: Vec<f32> = []
+    let h: Vec<f32> = Vec.filled(jd, 0.0f32)
+    let i: u64 = 0
+    while i < t {
+        let steps: u64 = 0
+        let moved = false
+        while !moved {
+            for c in 0..jd {
+                h[c] = dam.num.tanh(ep[i * jd + c] + st.out[c])
+            }
+            let logit = out.run(h, 1)
+            let best = argmax(logit, 0)
+            let lt = log_softmax(logit, 0, logit.len())
+            let id = ids[best]
+            path = path + lt[best]
+            if !dc.tdt {
+                if id == 0 {
+                    i += 1
+                    moved = true
+                } else {
+                    tokp = tokp + lt[best]
+                    lp.push(lt[best])
+                    toks.push(Token { id, frame: i })
+                    advance(dc, mut st, id)
+                    steps += 1
+                    if steps >= MAX_SYMBOLS {
+                        i += 1
+                        moved = true
+                    }
+                }
+            } else {
+                let dl = dc.dur.run(h, 1)
+                let ld = log_softmax(dl, 0, dl.len())
+                let d: u64 = 0
+                if id == 0 {
+                    d = argmax(dl, 1)
+                    st.run = 0
+                } else {
+                    d = argmax(dl, 0)
+                    tokp = tokp + lt[best]
+                    lp.push(lt[best])
+                    toks.push(Token { id, frame: i })
+                    advance(dc, mut st, id)
+                    st.run = if d == 0 { st.run + 1 } else { 0 }
+                }
+                path = path + ld[d]
+                if id != 0 && st.run >= TDT_MAX_SYM {
+                    d = 1
+                    st.run = 0
+                }
+                if d > 0 {
+                    i += d
+                    moved = true
+                }
+            }
+        }
+    }
+    Scored { toks, path, tokp, lp }
+}
+
+/// The joiner's encoder projection of an encoder output (t rows).
+pub fn Decoder.project(dc: Decoder, enc: [f32], t: u64) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    dc.j_enc.run(enc, t)
+}

@@ -68,7 +68,11 @@ int32_t dam_mtl_open(int32_t prof) {
 // The pipeline of kernel `name` (its number), or -1.
 int32_t dam_mtl_kernel(const uint8_t *name, size_t n) {
     @autoreleasepool {
-        if (npipes >= MAX_PIPES || n >= sizeof pipe_names[0]) return -1;
+        if (n >= sizeof pipe_names[0]) return -1;
+        // a kernel already made (a second model looks its kernels up too): the same pipeline
+        for (int32_t i = 0; i < npipes; i++)
+            if (strncmp(pipe_names[i], (const char *)name, n) == 0 && pipe_names[i][n] == 0) return i;
+        if (npipes >= MAX_PIPES) return -1;
         NSString *s = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         id<MTLFunction> f = [lib newFunctionWithName:s];
         if (!f) return -1;

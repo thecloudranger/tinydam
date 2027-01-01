@@ -1,6 +1,7 @@
 /// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given.
 ///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH]
 ///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
+///                      [--mix MODEL2.tzf:LANG2 [--mix-bias B]]
 ///     `--cpu` multiplies as TinyASR does by default on this CPU: int8 / int4 weights kept, activations quantized
 ///     to int8 per group (its output, byte for byte); `--f32` widens every weight to f32 instead (TinyASR's
 ///     INT8_DOT=0 path, which the GPU also follows). BLOOD_THREADS caps the threads (all cores by default).
@@ -19,6 +20,12 @@
 ///     `--speaker-model` says where. Off by default. A turn of one window hop (0.75 s) or less between two turns of
 ///     one other speaker takes their speaker, and a back-and-forth run of short turns whose speakers sound alike
 ///     there gets one speaker (dam.speakers.settle); `--no-smooth` keeps both.
+///     `--mix MODEL2.tzf:LANG2` transcribes a recording that switches between two models' languages (Arabic and
+///     English: `models/ar.tzf --lang ar --mix models/en-es-it-pt.tzf:en`). Each piece is cut by the model that wrote
+///     the piece before it (the first model at the start; a model with the end-of-turn head cuts with it), decoded
+///     greedily by both, and the words of the one surer of them kept (dam.asr.mix_second). `--mix-bias B` adds B to
+///     the second model's mean token log-probability (0 by default; > 0 favours it). 1.5-1.7x the time of one model. Not with
+///     `--fixed`, `--cpu-lanes` or `--beam` over 1. TINYDAM_MIX_TRACE=1 prints every piece with both texts on stderr.
 ///   tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]
 ///     Speaker turns only (no transcript), as RTTM on stdout; MODEL.tzf gives only the VAD thresholds.
 ///   tinydam campp16 CAMPP.onnx OUT.campp16   (the CAM++ weights at 16 bits, about 14 MB; `--speaker-model` takes
@@ -42,7 +49,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--beam N] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH] [--mix MODEL2.tzf:LANG2 [--mix-bias B]]\n         (--mix: a recording in two languages, each piece from the model surer of its words)\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--beam N] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -439,6 +446,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let speakers = ""
     let speaker_model = ""
     let smoothing = true
+    let mix = ""
+    let mix_bias = 0.0f32
     let batch = BATCH
     let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false, f32: false, beam: 1, speakers: "", smoothing: true, speaker_model: "" }
     let i: u64 = 0
@@ -531,6 +540,18 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             i += 2
         } else if args[i] == "--vad-model" && i + 1 < args.len() {
             vad_model = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--mix" && i + 1 < args.len() {
+            mix = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--mix-bias" && i + 1 < args.len() {
+            let v = std.num.parse_f64(args[i + 1]) catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("tinydam: --mix-bias takes a number")
+                    return 2
+                }
+            }
+            mix_bias = v.to_f32()
             i += 2
         } else {
             pos.push(args[i].clone())
@@ -628,6 +649,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         std.sys.Stdio.eprintln("tinydam: speaker labels need the VAD cuts (drop --fixed)")
         return 2
     }
+    let mix_parts = mix.split(":")
+    if !mix.is_empty() && (mix_parts.len() != 2 || fixed || cpu_lanes > 0 || beam > 1 || cmd != "transcribe") {
+        std.sys.Stdio.eprintln("tinydam: --mix takes MODEL2.tzf:LANG2 (transcribe, greedy, without --fixed or --cpu-lanes)")
+        return 2
+    }
     // the speaker model is read before the long work, so a bad path fails at once
     let sps: Vec<dam.speakers.Speakers> = []
     if !speakers.is_empty() && cmd == "transcribe" {
@@ -658,6 +684,27 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.eprintln("tinydam: $what")
             return 1
         }
+    }
+    // --mix: the second model and its language
+    let mix2: Vec<dam.asr.Model> = []
+    let k2: u64 = 0
+    if !mix.is_empty() {
+        let mb2 = std.sys.Fs.read(mix_parts[0])?
+        let m2 = try {
+            if use_gpu { dam.asr.load_gpu(move mb2)? } else { dam.asr.load(move mb2, !f32_path)? }
+        } catch {
+            dam.tzf.BadModel { what } => {
+                std.sys.Stdio.eprintln("tinydam: ${mix_parts[0]}: $what")
+                return 1
+            }
+        }
+        k2 = m2.lang(mix_parts[1]) catch {
+            dam.asr.BadLang { what } => {
+                std.sys.Stdio.eprintln("tinydam: $what")
+                return 1
+            }
+        }
+        mix2.push(m2)
     }
     let audio = read_audio(pos[2])?
     if audio.is_empty() {
@@ -719,7 +766,21 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             return 1
         }
         let vf = model.speech_flags(audio, vad, mut tm)
-        let ws = model.transcribe_flags(audio, k, vf, use_gpu, opts, mut tm)
+        let ws: Vec<dam.file.Word> = []
+        if mix2.get_view(0) is .Some(m2) {
+            // each piece decoded by both models, the surer one's words kept (dam.asr.transcribe_mix)
+            let vf2 = m2.speech_flags(audio, vad, mut tm)
+            let segs: Vec<dam.asr.MixSeg> = []
+            ws = model.transcribe_mix(m2, audio, k, k2, vf, vf2, use_gpu, mix_bias, opts.chains, mut tm, mut segs)
+            if std.sys.Env.var("TINYDAM_MIX_TRACE") is .Some(_) {
+                // start end (s, of the words given out) a b open0 next (frames) model head n1 t1 l1 c1 n2 t2 l2 c2 text1 text2
+                for g in segs {
+                    std.sys.Stdio.eprintln("mix\t${g.start}\t${g.end}\t${g.a}\t${g.b}\t${g.open0}\t${g.next}\t${if g.second { 2u64 } else { 1u64 }}\t${if g.head { 1u64 } else { 0u64 }}\t${g.n1}\t${g.t1}\t${g.l1}\t${g.c1}\t${g.n2}\t${g.t2}\t${g.l2}\t${g.c2}\t${g.text1}\t${g.text2}")
+                }
+            }
+        } else {
+            ws = model.transcribe_flags(audio, k, vf, use_gpu, opts, mut tm)
+        }
         let labels: Vec<u64> = []
         if sps.get_view(0) is .Some(sp) {
             let s0 = std.perf.now_ns()
