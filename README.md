@@ -7,6 +7,8 @@
 
 <h3 align="center">Arabic and English speech to text on your Mac.<br>Two hours of audio in 41 seconds.</h3>
 
+<p align="center" dir="rtl"><b>tinydam</b> يحوّل الكلام العربي والإنجليزي إلى نص على جهاز الماك، بالفصحى وإحدى عشرة لهجة.<br>ساعتان من الصوت في ٤١ ثانية، وكل شيء يعمل على جهازك دون رفع أي ملف.</p>
+
 <p align="center">
 <a href="https://github.com/thecloudranger/tinydam/releases/latest"><img alt="release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-c8102e?style=flat-square&labelColor=1c1d1f"></a> <a href="https://blood-lang.org"><img alt="written in Blood" src="https://img.shields.io/badge/written%20in-Blood-c8102e?style=flat-square&labelColor=1c1d1f"></a> <img alt="macOS Apple silicon" src="https://img.shields.io/badge/macOS-Apple%20silicon-6e0a1a?style=flat-square&labelColor=1c1d1f"> <img alt="GPU Metal" src="https://img.shields.io/badge/GPU-Metal-6e0a1a?style=flat-square&labelColor=1c1d1f"> <a href="https://huggingface.co/TelegramMessenger/TinyASR"><img alt="models TinyASR" src="https://img.shields.io/badge/models-TinyASR-a45a3a?style=flat-square&labelColor=1c1d1f"></a> <a href="LICENSE"><img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-a45a3a?style=flat-square&labelColor=1c1d1f"></a>
 </p>
