@@ -619,9 +619,10 @@ priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u6
     let tb = std.num.max(262_144 / (fo * 9 * cin), 1)
     let n = lin.n
     let y: Vec<f32> = Vec.filled((to + 2 * pad) * fo * n, 0.0f32)
-    let i0: u64 = 0
-    while i0 < to {
-        let nb = std.num.min(tb, to - i0)
+    // blocks of tb output rows, one task each (model.rs `conv3c`: par::chunks_mut)
+    std.tasks.par_for_chunks_mut(mut y[pad * fo * n..(pad + to) * fo * n], tb * fo * n, { blk, yo =>
+        let i0 = blk * tb
+        let nb = yo.len() / (fo * n)
         let col: Vec<f32> = Vec.filled(nb * fo * 9 * cin, 0.0f32)
         for i in i0..i0 + nb {
             for j in 0..fo {
@@ -644,12 +645,8 @@ priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u6
         let yb = lin.run(col, nb * fo)
         let yn = yb.len()
         dam.q8.swoosh_r(mut yb, 0, yn)
-        let o = (pad + i0) * fo * n
-        for i in 0..yb.len() {
-            y[o + i] = yb[i]
-        }
-        i0 += nb
-    }
+        let _ = std.slice.copy_from(mut yo, yb)
+    })
     (y, to, fo)
 }
 
@@ -667,9 +664,10 @@ priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> needs { dam.q8.Ke
     let row = FW * C3
     let tb = std.num.max(RB / FW, 1)
     let z: Vec<f32> = Vec.filled(t * row, 0.0f32)
-    let i0: u64 = 0
-    while i0 < t {
-        let nb = std.num.min(tb, t - i0)
+    // blocks of tb rows, one task each (model.rs `Embed::convnext`: par::chunks_mut)
+    std.tasks.par_for_chunks_mut(mut z, tb * row, { blk, zo =>
+        let i0 = blk * tb
+        let nb = zo.len() / row
         let y: Vec<f32> = Vec.filled(nb * row, 0.0f32)
         for i in i0..i0 + nb {
             for f in 0..FW {
@@ -694,12 +692,10 @@ priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> needs { dam.q8.Ke
         dam.q8.swoosh_l(mut h, 0, hn)
         let zb = e.pw2.run(h, nb * FW)
         let ro = (3 + i0) * row
-        let zo = i0 * row
         for i in 0..zb.len() {
-            z[zo + i] = zb[i] + rows[ro + i]
+            zo[i] = zb[i] + rows[ro + i]
         }
-        i0 += nb
-    }
+    })
     z
 }
 
