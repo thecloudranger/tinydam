@@ -296,17 +296,19 @@ pub fn load(z: dam.tzf.Tzf, q8: bool) -> Encoder needs { dam.q8.Kern } fails { d
 
 /// SwooshL / SwooshR over the rows of x (n wide) in the row blocks TinyASR applies it to (its NEON part covers
 /// whole runs of 16 values of each block).
-priv fn swoosh_blocks(mut x: [f32], rows: u64, n: u64, block: u64, left: bool) needs { dam.q8.Kern } {
-    let r0: u64 = 0
-    while r0 < rows {
-        let r1 = std.num.min(r0 + block, rows)
-        if left {
-            dam.q8.swoosh_l(mut x, r0 * n, r1 * n)
-        } else {
-            dam.q8.swoosh_r(mut x, r0 * n, r1 * n)
-        }
-        r0 = r1
+priv fn swoosh_blocks(mut x: [f32], rows: u64, n: u64, block: u64, left: bool) needs { dam.q8.Kern, std.tasks.Tasks } {
+    if rows == 0 || n == 0 {
+        return
     }
+    // one task per block of rows (the same blocks as one after another)
+    std.tasks.par_for_chunks_mut(mut x[0..rows * n], block * n, { _, c =>
+        let cn = c.len()
+        if left {
+            dam.q8.swoosh_l(mut c, 0, cn)
+        } else {
+            dam.q8.swoosh_r(mut c, 0, cn)
+        }
+    })
 }
 
 /// BiasNorm per row: x * exp(log_scale) / rms(x - bias).
@@ -499,48 +501,53 @@ priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) needs
     }
     let g0 = lp * d
     let yo: Vec<f32> = Vec.filled(t * d, 0.0f32)
-    let b: Vec<f32> = Vec.filled(d, 0.0f32)
-    for i in 0..t {
-        let ro = i * d
-        for c in 0..d {
-            yo[ro + c] = cv.causal_b[c]
-        }
-        for u in 0..half {
-            mul_add(mut yo, ro, cv.causal_w, u * d, pad, (i + u) * d, d)
-        }
-        // chunkwise part: centred kernel inside the piece, zero outside, edge-scaled
-        let u0 = if lp > i { lp - i } else { 0 }
-        let u1 = std.num.min(k, t + lp - i)
-        for c in 0..d {
-            b[c] = cv.chunk_b[c]
-        }
-        for u in u0..u1 {
-            mul_add(mut b, 0, cv.chunk_w, u * d, pad, g0 + (i + u - lp) * d, d)
-        }
-        let has_l = if t < k { true } else { i < k }
-        let has_r = if t < k { true } else { i >= t - k }
-        let li = i
-        let rj = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0 }
-        let le = li * d
-        let re = (k + rj) * d
-        if has_l && has_r {
+    // blocks of RB rows, one task each: a row reads only pad and the weights
+    std.tasks.par_for_chunks_mut(mut yo, RB * d, { blk, yb =>
+        let b: Vec<f32> = Vec.filled(d, 0.0f32)
+        let nr = yb.len() / d
+        for ii in 0..nr {
+            let i = blk * RB + ii
+            let ro = ii * d
             for c in 0..d {
-                yo[ro + c] = yo[ro + c] + b[c] * (1.0f32 + cv.scale[le + c] + cv.scale[re + c])
+                yb[ro + c] = cv.causal_b[c]
             }
-        } else if has_l {
-            for c in 0..d {
-                yo[ro + c] = yo[ro + c] + b[c] * (1.0f32 + cv.scale[le + c])
+            for u in 0..half {
+                mul_add(mut yb, ro, cv.causal_w, u * d, pad, (i + u) * d, d)
             }
-        } else if has_r {
+            // chunkwise part: centred kernel inside the piece, zero outside, edge-scaled
+            let u0 = if lp > i { lp - i } else { 0 }
+            let u1 = std.num.min(k, t + lp - i)
             for c in 0..d {
-                yo[ro + c] = yo[ro + c] + b[c] * (1.0f32 + cv.scale[re + c])
+                b[c] = cv.chunk_b[c]
             }
-        } else {
-            for c in 0..d {
-                yo[ro + c] = yo[ro + c] + b[c]
+            for u in u0..u1 {
+                mul_add(mut b, 0, cv.chunk_w, u * d, pad, g0 + (i + u - lp) * d, d)
+            }
+            let has_l = if t < k { true } else { i < k }
+            let has_r = if t < k { true } else { i >= t - k }
+            let li = i
+            let rj = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0 }
+            let le = li * d
+            let re = (k + rj) * d
+            if has_l && has_r {
+                for c in 0..d {
+                    yb[ro + c] = yb[ro + c] + b[c] * (1.0f32 + cv.scale[le + c] + cv.scale[re + c])
+                }
+            } else if has_l {
+                for c in 0..d {
+                    yb[ro + c] = yb[ro + c] + b[c] * (1.0f32 + cv.scale[le + c])
+                }
+            } else if has_r {
+                for c in 0..d {
+                    yb[ro + c] = yb[ro + c] + b[c] * (1.0f32 + cv.scale[re + c])
+                }
+            } else {
+                for c in 0..d {
+                    yb[ro + c] = yb[ro + c] + b[c]
+                }
             }
         }
-    }
+    })
     swoosh_blocks(mut yo, t, d, RB, false)
     let y = cv.out.run(yo, t)
     add_into(mut x, y)
