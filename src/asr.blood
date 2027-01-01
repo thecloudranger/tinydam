@@ -993,6 +993,46 @@ pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu
         let out: Vec<dam.file.Word> = []
         let r = m.run()
         st.eof = opts.feed == 0
+        if !gpu && opts.feed == 0 && std.tasks.Tasks.width() > 1 {
+            // on the CPU, the recording heard whole: chains decode ahead from silent frames, each in its own task,
+            // then the true cutting runs through the pieces they decoded (any they did not: here)
+            let nch = std.num.clamp(nf / CHAIN_FRAMES, 1, std.tasks.Tasks.width())
+            if opts.chains > 0 {
+                nch = std.num.min(opts.chains, 64)
+            }
+            let starts = chain_starts(vf, 0, nf, nch)
+            starts[0] = opts.start
+            let seen = std.sync.Mutex.new(Set.new())
+            let done = std.tasks.par_map(starts, { g => m.head_chain(g, vf, x, lang, seen) })
+            let _ = std.sync.Mutex.into_inner(move seen)
+            let hm: Map<u64, HeadDecoded> = Map.new()
+            for d in move done {
+                for h in move d {
+                    let k = h.key
+                    hm.insert(k, move h)
+                }
+            }
+            while true {
+                let k = state_key(st.open0, st.ctx)
+                if hm.remove(k) is .Some(h) {
+                    let ws = dam.file.finish(mut st, h.plan, h.toks, m.pieces, li, vf)
+                    st.tried = 0
+                    tm.pieces += 1
+                    for w in move ws {
+                        out.push(w)
+                    }
+                    continue
+                }
+                let .Some((_, ws)) = m.next_piece(mut r, x, vf, mut st, lang, gpu, opts.feed, audio.len(), mut tm) else {
+                    break
+                }
+                for w in move ws {
+                    out.push(w)
+                }
+            }
+            r.close()
+            return out
+        }
         while m.next_piece(mut r, x, vf, mut st, lang, gpu, opts.feed, audio.len(), mut tm) is .Some((_, ws)) {
             for w in move ws {
                 out.push(w)
@@ -1395,6 +1435,74 @@ priv fn Model.plan_head(m: Model, mut r: dam.gencoder.Run, x: [f32], vf: [bool],
     HeadPlan { kind: 2, plan: dam.file.Plan { open0, ctx, a, b, end, full, last, heard, quiet, fin }, pre, pmap }
 }
 
+/// The next piece of the end-of-turn head's cutting from state `st` (`next_piece` before its words): the plan and
+/// its tokens, the state's `tried` reset; none at the end.
+priv fn Model.head_piece(m: Model, mut r: dam.gencoder.Run, x: [f32], vf: [bool], mut st: dam.file.State, lang: u64, gpu: bool, feed: u64, total: u64, mut tm: Times) -> Option<(dam.file.Plan, Vec<dam.decoder.Token>)> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    while true {
+        let n = if st.eof { vf.len() } else { std.num.min(st.avail / dam.file.FR, vf.len()) }
+        let hp = m.plan_head(mut r, x, vf, mut st, n, st.eof, lang, gpu, mut tm)
+        if hp.kind == 0 {
+            return .None
+        }
+        if hp.kind == 1 {
+            if st.avail < total {
+                st.avail = std.num.min(st.avail + feed, total)
+            } else {
+                st.eof = true
+            }
+            continue
+        }
+        let p = hp.plan
+        let toks: Vec<dam.decoder.Token> = []
+        if hp.pre.get_view(0) is .Some(e) {
+            toks = dam.file.remap(m.search_enc(e, lang), hp.pmap)
+        } else {
+            let map = dam.file.kept(vf, p.a, p.b)
+            let e = m.encode_x(mut r, dam.file.audio_of(x, map), lang, gpu, mut tm)
+            toks = dam.file.remap(m.search_enc(e, lang), map)
+        }
+        tm.pieces += 1
+        st.tried = 0
+        return .Some((p, toks))
+    }
+    .None
+}
+
+/// A piece of the head's cutting decoded by a chain: its start state, plan and tokens.
+priv struct HeadDecoded {
+    key: u64
+    plan: dam.file.Plan
+    toks: Vec<dam.decoder.Token>
+}
+
+/// One chain of the head's cutting on the CPU, the recording heard whole: from frame `g` (no left context), a piece
+/// at a time, until a start another chain has had (`seen`) or the end. With the whole recording heard, a piece
+/// depends only on where it starts and its left context, so a chain that reaches a start the true cutting reaches
+/// decodes from there what the true cutting would.
+priv fn Model.head_chain(m: Model, g: u64, vf: [bool], x: [f32], lang: u64, seen: std.sync.Mutex<Set<u64>>) -> Vec<HeadDecoded> needs { dam.num.Libm, dam.q8.Kern, dam.gpu.Metal, std.tasks.Tasks } {
+    let li = m.langs[lang]
+    let out: Vec<HeadDecoded> = []
+    let r = dam.gencoder.Run.new(dam.gencoder.no_kernels())
+    let tm = Times.new()
+    let st = dam.file.State.new()
+    st.open0 = g
+    st.eof = true
+    while true {
+        let k = state_key(st.open0, st.ctx)
+        if !claim(seen, k) {
+            break
+        }
+        let .Some((p, toks)) = m.head_piece(mut r, x, vf, mut st, lang, false, 0, 0, mut tm) else {
+            break
+        }
+        let (o, cx) = dam.file.next_state(p, toks, m.pieces, li)
+        out.push(HeadDecoded { key: k, plan: p, toks })
+        st.open0 = o
+        st.ctx = cx
+    }
+    out
+}
+
 /// The next piece of a recording (`x` whole 40 ms frames, `vf` their speech flags) from the cutting state `st`:
 /// where its audio ends (frame) and its words, the state moved on; none at the end. With the end-of-turn head,
 /// `plan_head` cuts, the recording heard whole, or with `feed` > 0 handed in `feed` samples at a time (of `total`)
@@ -1406,34 +1514,10 @@ pub fn Model.next_piece(m: Model, mut r: dam.gencoder.Run, x: [f32], vf: [bool],
         if feed == 0 {
             st.eof = true
         }
-        while true {
-            let n = if st.eof { vf.len() } else { std.num.min(st.avail / dam.file.FR, vf.len()) }
-            let hp = m.plan_head(mut r, x, vf, mut st, n, st.eof, lang, gpu, mut tm)
-            if hp.kind == 0 {
-                return .None
-            }
-            if hp.kind == 1 {
-                if st.avail < total {
-                    st.avail = std.num.min(st.avail + feed, total)
-                } else {
-                    st.eof = true
-                }
-                continue
-            }
-            let p = hp.plan
-            let toks: Vec<dam.decoder.Token> = []
-            if hp.pre.get_view(0) is .Some(e) {
-                toks = dam.file.remap(m.search_enc(e, lang), hp.pmap)
-            } else {
-                let map = dam.file.kept(vf, p.a, p.b)
-                let e = m.encode_x(mut r, dam.file.audio_of(x, map), lang, gpu, mut tm)
-                toks = dam.file.remap(m.search_enc(e, lang), map)
-            }
-            tm.pieces += 1
-            st.tried = 0
-            return .Some((p.b, dam.file.finish(mut st, p, toks, m.pieces, li, vf)))
+        let .Some((p, toks)) = m.head_piece(mut r, x, vf, mut st, lang, gpu, feed, total, mut tm) else {
+            return .None
         }
-        return .None
+        return .Some((p.b, dam.file.finish(mut st, p, toks, m.pieces, li, vf)))
     }
     let .Some(p) = dam.file.plan(vf, st.open0, st.ctx) else {
         return .None
