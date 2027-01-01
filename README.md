@@ -112,7 +112,7 @@ We measured word error rate (WER) against reference transcripts made with Whispe
 | Debate, four speakers | 18 min | 7.3 s | 7.4 s | 20.7% | 19.7% |
 | Podcast, Gulf dialect | 20 min | 6.6 s | 7.8 s | 58.1% | 56.2% |
 | Podcast, Sudanese dialect | 45 min | 15.7 s | 16.8 s | 41.8% | 39.2% |
-| Interview, UAE minister | 55 min | 18.4 s | 17.3 s | 29.4% | 28.9% |
+| Economy interview, Emirati | 55 min | 18.4 s | 17.3 s | 29.4% | 28.9% |
 | News panel, eight speakers | 60 min | 20.9 s | 20.4 s | 15.2% | 14.4% |
 | Tech podcast, Cairo | 122 min | 40.9 s | 46.1 s | 67.5% | 66.4% |
 
@@ -140,7 +140,7 @@ Diarization error rate (DER) is the share of speech that is missed, or given to 
 | Tech podcast, Cairo | 3 | 3 | 4.1% |
 | News panel | 8 | 8 | 5.8% |
 | Debate | 4 | 4 | 8.1% |
-| Interview, UAE minister | 2 | 2 | 14.9% |
+| Economy interview, Emirati | 2 | 2 | 14.9% |
 | Podcast, Sudanese dialect | 2 | 2 | 17.2% |
 | Street interviews, Amman | 4 | 4 | 23.5% |
 | Street food, Cairo | 6 | 6 | 48.8% |
