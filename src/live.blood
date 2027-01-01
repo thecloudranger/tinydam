@@ -86,7 +86,7 @@ pub struct Session {
     tm: dam.asr.Times
 }
 
-pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.num.Libm, dam.gpu.Metal } {
+pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     // a run with no kernels when the full passes are on the CPU
     let run: Vec<dam.gencoder.Run> = [m.run()]
     Session {
@@ -173,7 +173,7 @@ priv fn Session.take_events(mut s: Session) -> Vec<Event> {
 }
 
 /// Feed 16 kHz audio (any length); what changed.
-pub fn Session.push(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, x: [f32]) -> Vec<Event> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Session.push(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, x: [f32]) -> Vec<Event> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if s.finished {
         return []
     }
@@ -195,7 +195,7 @@ pub fn Session.push(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, x: [f32]) 
 }
 
 /// End of audio: everything is frozen (the last commit), then nothing more happens.
-pub fn Session.finish(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) -> Vec<Event> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Session.finish(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) -> Vec<Event> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if s.finished {
         return []
     }
@@ -373,7 +373,7 @@ priv fn near(w: dam.text.W, l: [dam.text.W]) -> bool {
 }
 
 /// The open region decoded again with full context (and its left context).
-priv fn Session.redecode(mut s: Session, m: dam.asr.Model, final_pass: bool) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn Session.redecode(mut s: Session, m: dam.asr.Model, final_pass: bool) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     // left context, by how the last sentence was cut: none after an end of utterance, 1 s after a dot inside a full
     // pass, 4 s after a forced cut mid-sentence
     let a = imax(s.aud0, s.open0 - s.ctx_len) / FR
@@ -536,7 +536,7 @@ priv fn Session.commit(mut s: Session, m: dam.asr.Model, all: bool) {
 
 /// The sentence is over: the open text frozen, words the full pass did not give taken from the stream; a full stop if
 /// the model wrote no end.
-priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     let p0 = s.pos - s.quiet * FR
     if s.full_dirty || s.full_at < s.pos - FR {
         s.redecode(m, true)
@@ -564,7 +564,7 @@ priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.num.L
 }
 
 /// One 40 ms frame (the last one of the audio may be shorter: zero padded).
-priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32]) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32]) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     let f: Vec<f32> = Vec.filled(FR.to_u64(), 0.0f32)
     for i in 0..fr.len() {
         f[i] = fr[i]

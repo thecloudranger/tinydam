@@ -1,0 +1,363 @@
+/// Integer products on the CPU, as TinyASR's default integer path computes them on an ARM CPU with the dot-product
+/// extension (kernels.rs `Quant` in its `sdot` layout, `Quant::gemm_wide`, `gemm_attn_qk`, `gemm_attn_wv`): the
+/// weights keep their int8 / int4 codes, the activations are quantized to int8 per row and per group on every call,
+/// the int32 sums are scaled into f32 at each group's end and the bias is added last. The kernels are C
+/// (src/cpu/q8.c, ARM `sdot` by element, which Blood's SIMD types do not reach); the work is split here over
+/// Blood's task pool: blocks of rows, or with few rows groups of output panels. How the work is split never
+/// changes a result.
+namespace dam.q8
+
+pub shareable extern service Kern {
+    /// bit 0: the CPU has dotprod, bit 1: i8mm
+    fn caps() -> i32 = "dam_q8_caps"
+    /// 1: `sdot` kernels, 0: portable C (no dotprod, or TINYDAM_KERNEL=scalar)
+    fn path() -> i32 = "dam_q8_path"
+    fn force(p: i32) = "dam_q8_force"
+    fn pack(codes: [i8], n: u64, k: u64, int4: i32, mut w: [u8]) = "dam_q8_pack"
+    fn quant(a: [f32], m: u64, k: u64, g: u64, mut q: [i8], mut s: [f32]) = "dam_q8_quant"
+    fn quant16(a: [f32], m: u64, k: u64, g: u64, mut q: [i8], mut s: [f32]) = "dam_q8_quant16"
+    fn gemm(q: [i8], sa: [f32], rows: u64, w: [u8], sw: [f32], n: u64, k: u64, g: u64, int4: i32, jp0: u64, jp1: u64, bias: [f32], mut out: [f32], c0: u64, stride: u64) = "dam_q8_gemm"
+    fn keys(src: [f32], stride: u64, col0: u64, tk: u64, dh: u64, g: u64, mut w: [u8], mut s: [f32]) = "dam_q8_keys"
+    fn values(v: [f32], stride: u64, col0: u64, tk: u64, dh: u64, mut w: [u8], mut s: [f32]) = "dam_q8_values"
+    fn swoosh16(mut x: [f32], from: u64, n: u64, a: f32, b: f32, shift: f32, c: f32) = "dam_q8_swoosh"
+    fn softmax_exp16(mut x: [f32], from: u64, n: u64, max: f32) -> f32 = "dam_q8_softmax_exp"
+}
+
+/// Products smaller than this (multiply-adds) stay on one thread (par.rs `MIN_WORK`).
+pub const MIN_WORK: u64 = 524_288
+
+/// Integer weights (n x k) in panels of 8 outputs, one scale per (row, group).
+pub struct QW {
+    n: u64
+    k: u64
+    group: u64
+    int4: bool
+    /// activations at 16 bits (`QuantF` layers: the front end's projection, the joiner's output)
+    wide: bool
+    w: Vec<u8>
+    s: Vec<f32>
+    /// the bias padded to whole panels (zeros for `wide`: its bias comes after the two products)
+    bias8: Vec<f32>
+    bias: Vec<f32>
+}
+
+/// From codes (n x k, int8, or int4 in -8..=7) and one scale per row and group (n x k / group).
+pub fn new(codes: [i8], scales: [f32], n: u64, k: u64, group: u64, int4: bool, wide: bool, move bias: Vec<f32>) -> QW needs { Kern } {
+    let np = (n + 7) / 8
+    let ng = k / group
+    let pb = if int4 { k * 4 } else { k * 8 }
+    let w: Vec<u8> = Vec.filled(np * pb, 0u8)
+    Kern.pack(codes, n, k, if int4 { 1 } else { 0 }, mut w)
+    let s: Vec<f32> = Vec.filled(np * ng * 8, 0.0f32)
+    let div = if int4 { 16.0f32 } else { 1.0f32 }
+    for j in 0..n {
+        for c in 0..ng {
+            s[((j / 8) * ng + c) * 8 + j % 8] = scales[j * ng + c] / div
+        }
+    }
+    let bias8: Vec<f32> = Vec.filled(np * 8, 0.0f32)
+    if !wide {
+        for j in 0..bias.len() {
+            bias8[j] = bias[j]
+        }
+    }
+    QW { n, k, group, int4, wide, w, s, bias8, bias }
+}
+
+/// Rows per task for `rows` rows on `t` threads: about 4 tasks per thread, whole multiples of 8, 16 to `max`
+/// (par.rs `block_rows`).
+priv fn block_rows(rows: u64, max: u64, t: u64) -> u64 {
+    if t < 2 {
+        return max
+    }
+    let b = ((rows + 4 * t - 1) / (4 * t) + 7) / 8 * 8
+    std.num.clamp(b, 16, max)
+}
+
+/// Rows of x quantized for the kernels: m rows, or at 16 bits 2m rows (hi, lo).
+priv fn quantize(x: [f32], m: u64, k: u64, g: u64, wide: bool) -> (Vec<i8>, Vec<f32>) needs { Kern } {
+    let rows = if wide { 2 * m } else { m }
+    let q: Vec<i8> = Vec.filled(rows * k, 0i8)
+    let s: Vec<f32> = Vec.filled(rows * (k / g), 0.0f32)
+    if wide {
+        Kern.quant16(x, m, k, g, mut q, mut s)
+    } else {
+        Kern.quant(x, m, k, g, mut q, mut s)
+    }
+    (q, s)
+}
+
+/// The product of m rows of x (k each) with weights w / s (n x k, group g): m x n, or for `wide` 2m x n (the hi
+/// and lo rows' products), each + bias8.
+priv fn product(w: [u8], s: [f32], n: u64, k: u64, g: u64, int4: bool, bias8: [f32], x: [f32], m: u64, wide: bool) -> Vec<f32> needs { Kern, std.tasks.Tasks } {
+    let rows = if wide { 2 * m } else { m }
+    let np = (n + 7) / 8
+    let i4: i32 = if int4 { 1 } else { 0 }
+    let out: Vec<f32> = Vec.filled(rows * n, 0.0f32)
+    if m == 0 {
+        return out
+    }
+    let work = rows * n * k
+    let th = std.tasks.Tasks.width()
+    if th < 2 || work < MIN_WORK {
+        let (q, sa) = quantize(x[0..m * k], m, k, g, wide)
+        Kern.gemm(q, sa, rows, w, s, n, k, g, i4, 0, np, bias8, mut out, 0, n)
+        return out
+    }
+    let mb = block_rows(rows, 32, th)
+    if (rows + mb - 1) / mb < 2 * th && np >= 2 * th {
+        // few rows (decoder steps, short chunks): groups of output panels, one task each, into their own columns
+        let (q, sa) = quantize(x[0..m * k], m, k, g, wide)
+        let pg = (np + 4 * th - 1) / (4 * th)
+        let gs: Vec<u64> = []
+        let j: u64 = 0
+        while j < np {
+            gs.push(j)
+            j += pg
+        }
+        let parts = std.tasks.par_map(gs, { jp0 =>
+            let jp1 = std.num.min(jp0 + pg, np)
+            let wd = (jp1 - jp0) * 8
+            let o: Vec<f32> = Vec.filled(rows * wd, 0.0f32)
+            Kern.gemm(q, sa, rows, w, s, n, k, g, i4, jp0, jp1, bias8, mut o, jp0 * 8, wd)
+            o
+        })
+        for p in 0..gs.len() {
+            let j0 = gs[p] * 8
+            let o = parts[p]
+            let wd = o.len() / rows
+            let c = std.num.min(wd, n - j0)
+            for r in 0..rows {
+                for i in 0..c {
+                    out[r * n + j0 + i] = o[r * wd + i]
+                }
+            }
+        }
+        return out
+    }
+    // blocks of rows, one task each, which quantizes its own rows
+    std.tasks.par_for_chunks_mut(mut out, mb * n, { blk, o =>
+        let r0 = blk * mb
+        let nr = o.len() / n
+        let (q, sa) = if wide { quantize(x[r0 / 2 * k..(r0 + nr) / 2 * k], nr / 2, k, g, true) } else { quantize(x[r0 * k..(r0 + nr) * k], nr, k, g, false) }
+        Kern.gemm(q, sa, nr, w, s, n, k, g, i4, 0, np, bias8, mut o, 0, n)
+    })
+    out
+}
+
+/// m rows of x (k each) -> m rows of n (kernels.rs `Quant::gemm`, or `Quant::gemm_wide` for 16-bit activations:
+/// the hi and lo products added, then the bias).
+pub fn QW.apply(q: QW, x: [f32], m: u64) -> Vec<f32> needs { Kern, std.tasks.Tasks } {
+    let p = product(q.w, q.s, q.n, q.k, q.group, q.int4, q.bias8, x, m, q.wide)
+    if !q.wide {
+        return p
+    }
+    let n = q.n
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let hb = !q.bias.is_empty()
+    for r in 0..m {
+        for j in 0..n {
+            let v = p[2 * r * n + j] + p[(2 * r + 1) * n + j]
+            out[r * n + j] = if hb { v + q.bias[j] } else { v }
+        }
+    }
+    out
+}
+
+/// Whether the integer path multiplies attention Q K^T of `rows` queries and `tk` keys of `dh` values
+/// (`gemm_attn_qk`: dh a multiple of 16, at least 128 of each).
+pub fn qk_int(rows: u64, tk: u64, dh: u64) -> bool {
+    dh >= 16 && dh % 16 == 0 && rows >= 128 && tk >= 128
+}
+
+/// Q K^T (rows x tk) with Q (rows x dh) and keys at col0 of rows of `stride` (kernels.rs `gemm_attn_qk`, integer
+/// path: check `qk_int` first).
+pub fn attn_qk(q: [f32], rows: u64, kmat: [f32], tk: u64, dh: u64, stride: u64, col0: u64) -> Vec<f32> needs { Kern, std.tasks.Tasks } {
+    let g: u64 = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 }
+    let np = (tk + 7) / 8
+    let w: Vec<u8> = Vec.filled(np * dh * 8, 0u8)
+    let s: Vec<f32> = Vec.filled(np * (dh / g) * 8, 0.0f32)
+    Kern.keys(kmat, stride, col0, tk, dh, g, mut w, mut s)
+    let zero: Vec<f32> = Vec.filled(np * 8, 0.0f32)
+    product(w, s, tk, dh, g, false, zero, q, rows, false)
+}
+
+/// Whether the integer path multiplies attention weights (rows x tk) by values (`gemm_attn_wv`).
+pub fn wv_int(rows: u64, tk: u64) -> bool {
+    rows >= 128 && tk >= 128
+}
+
+/// W V (rows x dh) with W (rows x tk) and values at col0 of rows of `stride` (kernels.rs `gemm_attn_wv`, integer
+/// path: check `wv_int` first). The time steps are padded with zeros to a multiple of 64.
+pub fn attn_wv(att: [f32], rows: u64, tk: u64, v: [f32], dh: u64, stride: u64, col0: u64) -> Vec<f32> needs { Kern, std.tasks.Tasks } {
+    let kp = (tk + 63) / 64 * 64
+    let np = (dh + 7) / 8
+    let w: Vec<u8> = Vec.filled(np * kp * 8, 0u8)
+    let s: Vec<f32> = Vec.filled(np * (kp / 64) * 8, 0.0f32)
+    Kern.values(v, stride, col0, tk, dh, mut w, mut s)
+    let zero: Vec<f32> = Vec.filled(np * 8, 0.0f32)
+    if kp == tk {
+        return product(w, s, dh, kp, 64, false, zero, att, rows, false)
+    }
+    let ap: Vec<f32> = Vec.filled(rows * kp, 0.0f32)
+    for r in 0..rows {
+        for c in 0..tk {
+            ap[r * kp + c] = att[r * tk + c]
+        }
+    }
+    product(w, s, dh, kp, 64, false, zero, ap, rows, false)
+}
+
+// ------------------------------------------------------------------------------------------- f32 element-wise
+
+/// dam.num.swoosh with its NEON part in C (the same operations, so the same bits; checked by the tests below).
+pub fn swoosh(mut x: [f32], from: u64, to: u64, shift: f32, c: f32) needs { Kern } {
+    let n16 = (to - from) / 16 * 16
+    if n16 > 0 {
+        Kern.swoosh16(mut x, from, n16, 1.0f32, 1.0f32, shift, c)
+    }
+    if from + n16 < to {
+        dam.num.swoosh(mut x, from + n16, to, shift, c)
+    }
+}
+
+/// SwooshL over x[from..to].
+pub fn swoosh_l(mut x: [f32], from: u64, to: u64) needs { Kern } {
+    swoosh(mut x, from, to, 4.0f32, 0.035f32)
+}
+
+/// SwooshR over x[from..to].
+pub fn swoosh_r(mut x: [f32], from: u64, to: u64) needs { Kern } {
+    swoosh(mut x, from, to, 1.0f32, 0.313_261_7f32)
+}
+
+/// dam.num.softmax with its NEON part in C (the same bits).
+pub fn softmax(mut x: [f32], from: u64, to: u64) needs { Kern } {
+    if to <= from {
+        return
+    }
+    let n16 = (to - from) / 16 * 16
+    let m = std.f32.MIN
+    for i in from..to {
+        if x[i] > m {
+            m = x[i]
+        }
+    }
+    let sum = if n16 > 0 { Kern.softmax_exp16(mut x, from, n16, m) } else { 0.0f32 }
+    for j in from + n16..to {
+        let e = dam.num.exp(x[j] - m)
+        x[j] = e
+        sum = sum + e
+    }
+    let inv = 1.0f32 / sum
+    for j in from..to {
+        x[j] = x[j] * inv
+    }
+}
+
+priv fn noise(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let u = (s >> 40).to_f32() / 16777216.0f32
+        v.push((u - 0.5f32) * scale)
+    }
+    v
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false
+        }
+    }
+    true
+}
+
+test "the C swoosh and softmax give dam.num's bits" {
+    provide { Kern } {
+        for n in [16u64, 37, 64, 200] {
+            let x = noise(n, n, 24.0f32)
+            let a = x.clone()
+            let b = x.clone()
+            swoosh_l(mut a, 0, n)
+            dam.num.swoosh_l(mut b, 0, n)
+            assert same_bits(a, b)
+            let c = x.clone()
+            let d = x.clone()
+            swoosh_r(mut c, 3, n)
+            dam.num.swoosh_r(mut d, 3, n)
+            assert same_bits(c, d)
+            let e = x.clone()
+            let f = x.clone()
+            softmax(mut e, 1, n)
+            dam.num.softmax(mut f, 1, n)
+            assert same_bits(e, f)
+        }
+    }
+}
+
+/// The integer product the way kernels.rs `Quant::gemm` defines it, one value at a time: per group the exact
+/// integer sum, then accf = fma(sum, wscale * ascale, accf), then the bias.
+priv fn reference(codes: [i8], scales: [f32], n: u64, k: u64, g: u64, x: [f32], m: u64, bias: [f32]) -> Vec<f32> needs { Kern } {
+    let (q, sa) = quantize(x, m, k, g, false)
+    let ng = k / g
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for r in 0..m {
+        for j in 0..n {
+            let acc = 0.0f32
+            for c in 0..ng {
+                let isum: i32 = 0
+                for i in c * g..(c + 1) * g {
+                    isum = isum + q[r * k + i].to_i32() * codes[j * k + i].to_i32()
+                }
+                acc = std.f32.fma(isum.to_f32(), scales[j * ng + c] * sa[r * ng + c], acc)
+            }
+            out[r * n + j] = acc + bias[j]
+        }
+    }
+    out
+}
+
+priv fn codes_of(n: u64, seed: u64, int4: bool) -> Vec<i8> {
+    let v: Vec<i8> = []
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let u = (s >> 33).to_i64()
+        v.push(if int4 { (u % 16 - 8).to_i8() } else { (u % 255 - 127).to_i8() })
+    }
+    v
+}
+
+test "the integer product matches the reference on both kernel paths" {
+    provide { Kern } {
+        provide { std.tasks.PoolTasks } {
+            for path in [1i32, 0] {
+                Kern.force(path)
+                for int4 in [false, true] {
+                    // odd sizes: a partial panel, a row tail, several groups, and the threaded splits
+                    for (m, n, k, g) in [(1u64, 13u64, 64u64, 64u64), (5, 40, 128, 32), (37, 21, 192, 64), (130, 96, 256, 64)] {
+                        let codes = codes_of(n * k, m + n + k, int4)
+                        let sw = noise(n * (k / g), n, 0.02f32)
+                        let scales: Vec<f32> = []
+                        for v in sw {
+                            scales.push(std.f32.abs(v) + 0.001f32)
+                        }
+                        let bias = noise(n, k, 1.0f32)
+                        let x = noise(m * k, m * 7 + 1, 6.0f32)
+                        let w = new(codes, scales, n, k, g, int4, false, bias.clone())
+                        let got = w.apply(x, m)
+                        let want = reference(codes, scales, n, k, g, x, m, bias)
+                        assert same_bits(got, want)
+                    }
+                }
+            }
+            Kern.force(1)
+        }
+    }
+}

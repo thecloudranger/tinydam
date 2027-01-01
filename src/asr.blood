@@ -11,7 +11,12 @@ pub struct Model {
     /// one encoder (the other list empty): a borrow of an element, never a copy of the weights
     cpu: Vec<dam.encoder.Encoder>
     gpu: Vec<dam.gencoder.GEncoder>
+    /// f32 unless only the CPU runs on TinyASR's integer path (then that one)
     decoder: dam.decoder.Decoder
+    /// the CPU path's integer decoder when the GPU also runs (it keeps `decoder` in f32)
+    cdec: Vec<dam.decoder.Decoder>
+    /// the CPU encoder is on TinyASR's integer path
+    q8: bool
     pieces: Vec<str>
     langs: Vec<dam.text.Lang>
     /// speech from a VAD probability over `vad_on` until one at or under `vad_off` (model.rs `vad_thresholds`)
@@ -67,21 +72,24 @@ priv fn parse(move bytes: Vec<u8>) -> dam.tzf.Tzf fails { dam.tzf.BadModel } {
 }
 
 /// The model for the CPU path.
-pub fn load(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
-    load_with(move bytes, true, false)?
+/// `q8`: TinyASR's integer path (its default on this CPU), else f32 (its INT8_DOT=0 path, as the GPU computes).
+pub fn load(move bytes: Vec<u8>, q8: bool) -> Model needs { dam.gpu.Metal, dam.q8.Kern } fails { dam.tzf.BadModel } {
+    load_with(move bytes, true, false, q8)?
 }
 
 /// The model with its encoder on the GPU.
-pub fn load_gpu(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
-    load_with(move bytes, false, true)?
+pub fn load_gpu(move bytes: Vec<u8>) -> Model needs { dam.gpu.Metal, dam.q8.Kern } fails { dam.tzf.BadModel } {
+    load_with(move bytes, false, true, false)?
 }
 
-/// The model with the encoder on the CPU (`cpu`: the streaming pass needs it), on the GPU, or both.
-pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool) -> Model needs { dam.gpu.Metal } fails { dam.tzf.BadModel } {
+/// The model with the encoder on the CPU (`cpu`: the streaming pass needs it), on the GPU, or both; `q8`: the CPU
+/// side (encoder and its decoder) on TinyASR's integer path.
+pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool, q8: bool) -> Model needs { dam.gpu.Metal, dam.q8.Kern } fails { dam.tzf.BadModel } {
     let z = parse(move bytes)?
     let ce: Vec<dam.encoder.Encoder> = []
+    let q = q8 && cpu
     if cpu {
-        ce.push(dam.encoder.load(z)?)
+        ce.push(dam.encoder.load(z, q)?)
     }
     let ge: Vec<dam.gencoder.GEncoder> = []
     let ks: Vec<dam.gencoder.Ks> = []
@@ -89,12 +97,16 @@ pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool) -> Model needs { dam
         ge.push(dam.gencoder.load(z)?)
         ks.push(dam.gencoder.kernels())
     }
-    let decoder = dam.decoder.load(z)?
+    let decoder = dam.decoder.load(z, q && !gpu)?
+    let cdec: Vec<dam.decoder.Decoder> = []
+    if q && gpu {
+        cdec.push(dam.decoder.load(z, true)?)
+    }
     let langs = dam.text.langs(z)?
     let (vad_on, vad_off) = vad_thresholds(z)?
     let left = z.setting("left_context", 0, 1024)?
     let chunk = z.setting("chunk", 1, 512)?
-    Model { cpu: ce, gpu: ge, decoder, pieces: z.pieces.clone(), langs, vad_on, vad_off, chunk, left, ks }
+    Model { cpu: ce, gpu: ge, decoder, cdec, q8: q, pieces: z.pieces.clone(), langs, vad_on, vad_off, chunk, left, ks }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -127,7 +139,7 @@ pub fn features(x: [f32]) -> (Vec<f32>, u64) needs { dam.num.Libm } {
 }
 
 /// Tokens of one piece of audio on the CPU (model.rs `Model::full` with beam 1): none for under 16 feature frames.
-pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let (feats, t) = features(x)
     if t < 16 {
         return []
@@ -136,6 +148,9 @@ pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Toke
         return []
     }
     let (out, te) = m.cpu[0].encode(feats, t, lang)
+    if m.cdec.get_view(0) is .Some(d) {
+        return d.greedy(out, te, lang)
+    }
     m.decoder.greedy(out, te, lang)
 }
 
@@ -174,7 +189,7 @@ priv fn piece_count(n: u64) -> u64 {
 }
 
 /// The text of a recording on the CPU: pieces on the pool's threads (BLOOD_THREADS), each computed as in phase 1.
-pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.num.Libm, std.tasks.Tasks } {
+pub fn Model.transcribe(m: Model, audio: [f32], lang: u64) -> str needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
     let ps: Vec<u64> = []
     for p in 0..piece_count(audio.len()) {
         ps.push(p)
@@ -205,7 +220,7 @@ pub fn Times.new() -> Times {
 }
 
 /// Fbank features of pieces a..b (each `len` samples, t frames) into buffer `fe`, in parallel.
-priv fn batch_features(audio: [f32], a: u64, b: u64, len: u64, t: u64, fe: dam.gpu.Buf) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn batch_features(audio: [f32], a: u64, b: u64, len: u64, t: u64, fe: dam.gpu.Buf) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     let fb = dam.fbank.Fbank.new()
     let ps: Vec<u64> = []
     for p in a..b {
@@ -234,7 +249,7 @@ pub struct GpuOpts {
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
 /// GPU together; while it encodes one batch the CPU decodes the previous one (a piece per thread) and computes the
 /// next one's features.
-pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, opts: GpuOpts, mut tm: Times) -> str needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, opts: GpuOpts, mut tm: Times) -> str needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if m.gpu.is_empty() {
         return ""
     }
@@ -329,7 +344,7 @@ pub fn Model.transcribe_gpu(m: Model, audio: [f32], lang: u64, opts: GpuOpts, mu
 }
 
 /// GPU encoder output of the first piece against the CPU's: (max abs difference, values that differ, values).
-pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64, u64) needs { dam.num.Libm, dam.gpu.Metal } {
+pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64, u64) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if m.gpu.is_empty() || cpu.cpu.is_empty() {
         return (0.0f32, 0, 0)
     }
@@ -365,7 +380,7 @@ pub fn Model.compare(m: Model, cpu: Model, audio: [f32], lang: u64) -> (f32, u64
 // ------------------------------------------------------------------------------------------- file mode
 
 /// Fbank features (t x 80) of `x`, blocks of frames on the pool.
-priv fn features_par(x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm, std.tasks.Tasks } {
+priv fn features_par(x: [f32], t: u64) -> Vec<f32> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
     let fb = dam.fbank.Fbank.new()
     let bs: Vec<u64> = []
     let i: u64 = 0
@@ -384,7 +399,7 @@ priv fn features_par(x: [f32], t: u64) -> Vec<f32> needs { dam.num.Libm, std.tas
 }
 
 /// Tokens of one piece's audio with the encoder on the GPU: none for under 16 feature frames.
-priv fn Model.gpu_tokens(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn Model.gpu_tokens(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     let t = dam.fbank.num_frames(x.len())
     if t < 16 || m.gpu.is_empty() {
         return []
@@ -443,7 +458,7 @@ priv fn state_key(open0: u64, ctx: u64) -> u64 {
 }
 
 /// Start chain c's next piece on the GPU (lane c), if no chain has had it yet; else the chain stops.
-priv fn Model.launch(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, vf: [bool], x: [f32], lang: u64, mut seen: Set<u64>, mut tm: Times) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+priv fn Model.launch(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, vf: [bool], x: [f32], lang: u64, mut seen: Set<u64>, mut tm: Times) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if !ch.live || ch.busy {
         return
     }
@@ -507,7 +522,7 @@ priv fn Model.collect(m: Model, mut ch: Chain, c: u64, mut r: dam.gencoder.Run, 
 /// (cuttings from different starts meet within a few pieces). Every piece decoded is kept by its start; the words
 /// come from walking the true cutting through them, so they are the same as one cutting alone. Half the chains
 /// are on the GPU while the CPU decodes the other half.
-pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad, gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
     let vf = m.speech_flags(audio, vad, mut tm)
     m.transcribe_flags(audio, lang, vf, gpu, opts, mut tm)
 }
@@ -520,8 +535,47 @@ pub fn Model.speech_flags(m: Model, audio: [f32], vad: dam.vad.Vad, mut tm: Time
     vf
 }
 
+/// A piece decoded by a CPU chain: its memo key and tokens (frames of the recording).
+priv struct Decoded {
+    key: u64
+    toks: Vec<dam.decoder.Token>
+}
+
+/// One chain on the CPU, start to stop in one task: the cutting from frame `g`, a piece at a time, until it
+/// reaches a start another chain has had (`seen`, shared) or the end.
+priv fn Model.cpu_chain(m: Model, g: u64, vf: [bool], x: [f32], lang: u64, seen: std.sync.Mutex<Set<u64>>) -> Vec<Decoded> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    let li = m.langs[lang]
+    let out: Vec<Decoded> = []
+    let open0 = g
+    let ctx: u64 = 0
+    while true {
+        let .Some(p) = dam.file.plan(vf, open0, ctx) else {
+            break
+        }
+        let k = state_key(open0, ctx)
+        let fresh = seen.with { mut st =>
+            if st.contains(k) {
+                false
+            } else {
+                st.insert(k)
+                true
+            }
+        }
+        if !fresh {
+            break
+        }
+        let map = dam.file.kept(vf, p.a, p.b)
+        let toks = dam.file.remap(m.piece_tokens(dam.file.audio_of(x, map), lang), map)
+        let (o, cx) = dam.file.next_state(p, toks, m.pieces, li)
+        out.push(Decoded { key: k, toks })
+        open0 = o
+        ctx = cx
+    }
+    out
+}
+
 /// `transcribe_file` from speech flags already computed.
-pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu: bool, opts: GpuOpts, mut tm: Times) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
     // whole 40 ms frames, the last one zero-padded (file.rs `finish`)
     let nf = vf.len()
     let x: Vec<f32> = Vec.filled(nf * dam.file.FR, 0.0f32)
@@ -531,8 +585,12 @@ pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu
     let li = m.langs[lang]
     let memo: Map<u64, Vec<dam.decoder.Token>> = Map.new()
     let nch = std.num.clamp(nf / CHAIN_FRAMES, 1, CHAINS)
+    if !gpu {
+        // on the CPU: a chain per thread, each in its own task start to stop
+        nch = std.num.clamp(nf / CHAIN_FRAMES, 1, std.num.max(std.tasks.Tasks.width(), 1))
+    }
     if opts.chains > 0 {
-        nch = std.num.min(opts.chains, CHAINS)
+        nch = std.num.min(opts.chains, if gpu { CHAINS } else { 64 })
     }
     let chains: Vec<Chain> = []
     let runs: Vec<dam.gencoder.Run> = []
@@ -554,9 +612,31 @@ pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu
         runs.push(r)
     }
     let seen: Set<u64> = Set.new()
+    if !gpu {
+        let shared = std.sync.Mutex.new(Set.new())
+        let starts: Vec<u64> = []
+        for c in chains {
+            starts.push(c.open0)
+        }
+        let done = std.tasks.par_map(starts, { g => m.cpu_chain(g, vf, x, lang, shared) })
+        for d in move done {
+            for p in move d {
+                if opts.trace {
+                    std.sys.Stdio.eprintln("piece ${p.key / 4}")
+                }
+                memo.insert(p.key, move p.toks)
+                tm.batches += 1
+            }
+            for c in 0..nch {
+                chains[c].live = false
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move shared)
+    }
     let dc = m.decoder
     let group: u64 = 0
-    let ngroups: u64 = if nch > 1 { 2 } else { 1 }
+    // two groups on the GPU (one encodes while the other decodes); on the CPU every chain runs at once
+    let ngroups: u64 = if nch > 1 && gpu { 2 } else { 1 }
     let idle: u64 = 0
     while idle < ngroups {
         // this group's pieces to the GPU (or, on the CPU, encoded and decoded on the pool)
@@ -692,7 +772,7 @@ pub fn words_text(ws: [dam.file.Word]) -> str {
 }
 
 /// One full pass over a piece of audio (model.rs `full`, beam 1): on the GPU with `r`, else on the CPU.
-pub fn Model.full(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, gpu: bool, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+pub fn Model.full(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, gpu: bool, mut tm: Times) -> Vec<dam.decoder.Token> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
     if gpu && !m.gpu.is_empty() {
         return m.gpu_tokens(mut r, x, lang, mut tm)
     }
@@ -705,20 +785,29 @@ pub fn Model.run(m: Model) -> dam.gencoder.Run needs { dam.gpu.Metal } {
 }
 
 /// A streaming pass in language `lang` (needs the CPU encoder).
-pub fn Model.stream(m: Model, lang: u64) -> dam.stream.Stream needs { dam.num.Libm } {
+pub fn Model.stream(m: Model, lang: u64) -> dam.stream.Stream needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    if m.cdec.get_view(0) is .Some(d) {
+        return dam.stream.new(m.cpu[0], d, lang, m.chunk, m.left)
+    }
     dam.stream.new(m.cpu[0], m.decoder, lang, m.chunk, m.left)
 }
 
-pub fn Model.accept(m: Model, mut s: dam.stream.Stream, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+pub fn Model.accept(m: Model, mut s: dam.stream.Stream, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    if m.cdec.get_view(0) is .Some(d) {
+        return s.accept(m.cpu[0], d, x)
+    }
     s.accept(m.cpu[0], m.decoder, x)
 }
 
-pub fn Model.stream_finish(m: Model, mut s: dam.stream.Stream) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+pub fn Model.stream_finish(m: Model, mut s: dam.stream.Stream) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    if m.cdec.get_view(0) is .Some(d) {
+        return s.finish(m.cpu[0], d)
+    }
     s.finish(m.cpu[0], m.decoder)
 }
 
 /// Wall time (ms) of encoding `k` pieces of 15 s one after another, then side by side on `k` lanes (gpu-lanes).
-pub fn Model.bench_lanes(m: Model, audio: [f32], lang: u64, k: u64) -> (u64, u64) needs { dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+pub fn Model.bench_lanes(m: Model, audio: [f32], lang: u64, k: u64) -> (u64, u64) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
     let e = m.gpu[0]
     let len: u64 = 240_000 + 6400
     let t = dam.fbank.num_frames(len)

@@ -24,7 +24,7 @@ pub struct Stream {
     finished: bool
 }
 
-pub fn new(enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, lang: u64, chunk: u64, left: u64) -> Stream needs { dam.num.Libm } {
+pub fn new(enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, lang: u64, chunk: u64, left: u64) -> Stream needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     Stream {
         lang,
         chunk,
@@ -50,7 +50,7 @@ pub fn Stream.window(s: Stream) -> u64 {
 }
 
 /// Feed 16 kHz audio; the tokens decoded from the chunks it completed (model.rs `Stream::accept`).
-pub fn Stream.accept(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+pub fn Stream.accept(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder, x: [f32]) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     for v in x {
         s.audio.push(v)
     }
@@ -94,7 +94,7 @@ pub fn Stream.accept(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.De
 }
 
 /// End of input: silence so the last audio goes through (model.rs `Stream::finish`).
-pub fn Stream.finish(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder) -> Vec<dam.decoder.Token> needs { dam.num.Libm } {
+pub fn Stream.finish(mut s: Stream, enc: dam.encoder.Encoder, dc: dam.decoder.Decoder) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let pad: Vec<f32> = Vec.filled(std.num.max(s.window() * 160, 16000), 0.0f32)
     let out = s.accept(enc, dc, pad)
     s.finished = true

@@ -36,18 +36,22 @@ pub struct AttnWeights {
     heads: u64
     qd: u64
     pd: u64
+    /// TinyASR's integer path: attention products in int8 where it uses them
+    q8: bool
 }
 
 pub struct SelfAttn {
     inp: dam.linear.Linear
     out: dam.linear.Linear
     heads: u64
+    q8: bool
 }
 
 pub struct NonlinAttn {
     inp: dam.linear.Linear
     out: dam.linear.Linear
     hid: u64
+    q8: bool
 }
 
 pub struct Layer {
@@ -98,13 +102,21 @@ pub struct Encoder {
 // ------------------------------------------------------------------------------------------- loading
 
 /// `name`.weight (n x k from its dims) and, with `bias`, `name`.bias, as an f32 Linear.
-pub fn load_linear(z: dam.tzf.Tzf, name: str, bias: bool) -> dam.linear.Linear fails { dam.tzf.BadModel } {
+pub fn load_linear(z: dam.tzf.Tzf, q8: bool, name: str, bias: bool) -> dam.linear.Linear needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
     let wn = "${name}.weight"
     let d = z.dims(wn)?
     let n = d[0]
-    let w = z.values(wn)?
-    let k = w.len() / n
+    let k: u64 = 1
+    for i in 1..d.len() {
+        k = k * d[i]
+    }
     let b: Vec<f32> = if bias { z.vec("${name}.bias", n)? } else { [] }
+    if q8 && z.int_grouped(wn, k) {
+        let (codes, scales) = z.int_codes(wn)?
+        let (g, int4) = z.int_kind(wn)
+        return dam.linear.Linear.from_ints(codes, scales, n, k, g, int4, false, b)
+    }
+    let w = z.values(wn)?
     dam.linear.Linear.from_rows(w, n, k, b)
 }
 
@@ -124,8 +136,20 @@ priv fn load_norm(z: dam.tzf.Tzf, name: str, dim: u64) -> BiasNorm fails { dam.t
 }
 
 /// A 3x3 convolution as a Linear over im2col rows with tap-major columns (model.rs `Tensors::conv_linear`).
-priv fn load_conv3(z: dam.tzf.Tzf, name: str, cout: u64, cin: u64) -> dam.linear.Linear fails { dam.tzf.BadModel } {
+priv fn load_conv3(z: dam.tzf.Tzf, q8: bool, name: str, cout: u64, cin: u64) -> dam.linear.Linear needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
     let kk = 9 * cin
+    let wn = "${name}.weight"
+    let (g, int4) = z.int_kind(wn)
+    if q8 && g == kk && kk % 16 == 0 && z.int_grouped(wn, kk) {
+        // one group spans the row: the reordering keeps every group's weights (model.rs `conv_linear`)
+        let (codes, scales) = z.int_codes(wn)?
+        let pc: Vec<i8> = Vec.filled(cout * kk, 0i8)
+        for i in 0..cout * kk {
+            let p = i % kk
+            pc[i] = codes[(i / kk) * kk + (p % cin) * 9 + p / cin]
+        }
+        return dam.linear.Linear.from_ints(pc, scales, cout, kk, kk, int4, false, z.vec("${name}.bias", cout)?)
+    }
     let v = z.vec("${name}.weight", cout * kk)?
     let pv: Vec<f32> = Vec.filled(cout * kk, 0.0f32)
     for i in 0..cout * kk {
@@ -135,11 +159,11 @@ priv fn load_conv3(z: dam.tzf.Tzf, name: str, cout: u64, cin: u64) -> dam.linear
     dam.linear.Linear.from_rows(pv, cout, kk, z.vec("${name}.bias", cout)?)
 }
 
-priv fn load_ff(z: dam.tzf.Tzf, p: str) -> FeedForward fails { dam.tzf.BadModel } {
-    FeedForward { inp: load_linear(z, "${p}.in_proj", true)?, out: load_linear(z, "${p}.out_proj", true)? }
+priv fn load_ff(z: dam.tzf.Tzf, q8: bool, p: str) -> FeedForward needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
+    FeedForward { inp: load_linear(z, q8, "${p}.in_proj", true)?, out: load_linear(z, q8, "${p}.out_proj", true)? }
 }
 
-priv fn load_conv(z: dam.tzf.Tzf, p: str, dim: u64, kernel: u64) -> Conv fails { dam.tzf.BadModel } {
+priv fn load_conv(z: dam.tzf.Tzf, q8: bool, p: str, dim: u64, kernel: u64) -> Conv needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
     let half = kernel / 2 + 1
     let sc = z.vec("${p}.depthwise_conv.chunkwise_conv_scale", 2 * dim * kernel)?
     let scale = transpose(sc[0..dim * kernel], dim, kernel)
@@ -148,20 +172,23 @@ priv fn load_conv(z: dam.tzf.Tzf, p: str, dim: u64, kernel: u64) -> Conv fails {
         scale.push(v)
     }
     Conv {
-        inp: load_linear(z, "${p}.in_proj", true)?,
+        inp: load_linear(z, q8, "${p}.in_proj", true)?,
         causal_w: transpose(z.vec("${p}.depthwise_conv.causal_conv.weight", dim * half)?, dim, half),
         causal_b: z.vec("${p}.depthwise_conv.causal_conv.bias", dim)?,
         chunk_w: transpose(z.vec("${p}.depthwise_conv.chunkwise_conv.weight", dim * kernel)?, dim, kernel),
         chunk_b: z.vec("${p}.depthwise_conv.chunkwise_conv.bias", dim)?,
         scale,
-        out: load_linear(z, "${p}.out_proj", true)?,
+        out: load_linear(z, q8, "${p}.out_proj", true)?,
         dim,
         kernel,
     }
 }
 
 /// The encoder from the model file (model.rs `Model::from_tensors`, Zipformer part).
-pub fn load(z: dam.tzf.Tzf) -> Encoder fails { dam.tzf.BadModel } {
+/// `q8`: TinyASR's integer path (its default on ARM CPUs with dotprod): integer weights stay integer where its
+/// rules keep them so, activations are quantized per call (dam.q8); else every weight is widened to f32 (its
+/// INT8_DOT=0 path, which the GPU encoder follows).
+pub fn load(z: dam.tzf.Tzf, q8: bool) -> Encoder needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
     let ns = z.setting("n_stacks", 1, 16)?
     let pos_dim = z.setting("pos_dim", 2, 1024)?
     let stacks: Vec<Stack> = []
@@ -180,24 +207,26 @@ pub fn load(z: dam.tzf.Tzf) -> Encoder fails { dam.tzf.BadModel } {
             let p = "${base}.layers.$l"
             layers.push(Layer {
                 attn: AttnWeights {
-                    in_proj: load_linear(z, "${p}.self_attn_weights.in_proj", true)?,
-                    pos: load_linear(z, "${p}.self_attn_weights.linear_pos", false)?,
+                    in_proj: load_linear(z, q8, "${p}.self_attn_weights.in_proj", true)?,
+                    pos: load_linear(z, q8, "${p}.self_attn_weights.linear_pos", false)?,
                     heads,
                     qd,
                     pd,
+                    q8,
                 },
-                ff1: load_ff(z, "${p}.feed_forward1")?,
-                ff2: load_ff(z, "${p}.feed_forward2")?,
-                ff3: load_ff(z, "${p}.feed_forward3")?,
+                ff1: load_ff(z, q8, "${p}.feed_forward1")?,
+                ff2: load_ff(z, q8, "${p}.feed_forward2")?,
+                ff3: load_ff(z, q8, "${p}.feed_forward3")?,
                 nonlin: NonlinAttn {
-                    inp: load_linear(z, "${p}.nonlin_attention.in_proj", true)?,
-                    out: load_linear(z, "${p}.nonlin_attention.out_proj", true)?,
+                    inp: load_linear(z, q8, "${p}.nonlin_attention.in_proj", true)?,
+                    out: load_linear(z, q8, "${p}.nonlin_attention.out_proj", true)?,
                     hid,
+                    q8,
                 },
-                sa1: SelfAttn { inp: load_linear(z, "${p}.self_attn1.in_proj", true)?, out: load_linear(z, "${p}.self_attn1.out_proj", true)?, heads },
-                sa2: SelfAttn { inp: load_linear(z, "${p}.self_attn2.in_proj", true)?, out: load_linear(z, "${p}.self_attn2.out_proj", true)?, heads },
-                conv1: load_conv(z, "${p}.conv_module1", dim, kernel)?,
-                conv2: load_conv(z, "${p}.conv_module2", dim, kernel)?,
+                sa1: SelfAttn { inp: load_linear(z, q8, "${p}.self_attn1.in_proj", true)?, out: load_linear(z, q8, "${p}.self_attn1.out_proj", true)?, heads, q8 },
+                sa2: SelfAttn { inp: load_linear(z, q8, "${p}.self_attn2.in_proj", true)?, out: load_linear(z, q8, "${p}.self_attn2.out_proj", true)?, heads, q8 },
+                conv1: load_conv(z, q8, "${p}.conv_module1", dim, kernel)?,
+                conv2: load_conv(z, q8, "${p}.conv_module2", dim, kernel)?,
                 norm: load_norm(z, "${p}.norm", dim)?,
                 bypass: z.vec("${p}.bypass.bypass_scale", dim)?,
                 bypass_mid: z.vec("${p}.bypass_mid.bypass_scale", dim)?,
@@ -221,21 +250,34 @@ pub fn load(z: dam.tzf.Tzf) -> Encoder fails { dam.tzf.BadModel } {
     if !z.per_row(on, ok) {
         fail dam.tzf.BadModel { what: "model file: encoder_embed.out is not int8 rows" }
     }
-    let (q, qs) = z.row_codes(on)?
-    let pq: Vec<f32> = Vec.filled(d0 * ok, 0.0f32)
-    for i in 0..d0 * ok {
-        let p = i % ok
-        pq[i] = q[(i / ok) * ok + (p % C3) * FW + p / C3]
+    let out_b = z.vec("encoder_embed.out.bias", d0)?
+    let out: dam.linear.Linear = if q8 && ok % 16 == 0 {
+        // QuantF on the integer path: activations at 16 bits (kernels.rs `QuantF::new`)
+        let (ci, cs) = z.int_codes(on)?
+        let pi: Vec<i8> = Vec.filled(d0 * ok, 0i8)
+        for i in 0..d0 * ok {
+            let p = i % ok
+            pi[i] = ci[(i / ok) * ok + (p % C3) * FW + p / C3]
+        }
+        dam.linear.Linear.from_ints(pi, cs, d0, ok, ok, false, true, out_b)
+    } else {
+        let (q, qs) = z.row_codes(on)?
+        let pq: Vec<f32> = Vec.filled(d0 * ok, 0.0f32)
+        for i in 0..d0 * ok {
+            let p = i % ok
+            pq[i] = q[(i / ok) * ok + (p % C3) * FW + p / C3]
+        }
+        dam.linear.Linear.from_codes(pq, qs, d0, ok, out_b)
     }
     let embed = Embed {
-        c0: load_conv3(z, "encoder_embed.conv.0", 8, 1)?,
-        c1: load_conv3(z, "encoder_embed.conv.4", 32, 8)?,
-        c2: load_conv3(z, "encoder_embed.conv.7", C3, 32)?,
+        c0: load_conv3(z, q8, "encoder_embed.conv.0", 8, 1)?,
+        c1: load_conv3(z, q8, "encoder_embed.conv.4", 32, 8)?,
+        c2: load_conv3(z, q8, "encoder_embed.conv.7", C3, 32)?,
         dw_w: transpose(z.vec("encoder_embed.convnext.depthwise_conv.weight", C3 * 49)?, C3, 49),
         dw_b: z.vec("encoder_embed.convnext.depthwise_conv.bias", C3)?,
-        pw1: load_linear(z, "encoder_embed.convnext.pointwise_conv1", true)?,
-        pw2: load_linear(z, "encoder_embed.convnext.pointwise_conv2", true)?,
-        out: dam.linear.Linear.from_codes(pq, qs, d0, ok, z.vec("encoder_embed.out.bias", d0)?),
+        pw1: load_linear(z, q8, "encoder_embed.convnext.pointwise_conv1", true)?,
+        pw2: load_linear(z, q8, "encoder_embed.convnext.pointwise_conv2", true)?,
+        out,
         norm: load_norm(z, "encoder_embed.out_norm", d0)?,
     }
     let n = z.setting("n_langs", 1, 256)?
@@ -254,14 +296,14 @@ pub fn load(z: dam.tzf.Tzf) -> Encoder fails { dam.tzf.BadModel } {
 
 /// SwooshL / SwooshR over the rows of x (n wide) in the row blocks TinyASR applies it to (its NEON part covers
 /// whole runs of 16 values of each block).
-priv fn swoosh_blocks(mut x: [f32], rows: u64, n: u64, block: u64, left: bool) {
+priv fn swoosh_blocks(mut x: [f32], rows: u64, n: u64, block: u64, left: bool) needs { dam.q8.Kern } {
     let r0: u64 = 0
     while r0 < rows {
         let r1 = std.num.min(r0 + block, rows)
         if left {
-            dam.num.swoosh_l(mut x, r0 * n, r1 * n)
+            dam.q8.swoosh_l(mut x, r0 * n, r1 * n)
         } else {
-            dam.num.swoosh_r(mut x, r0 * n, r1 * n)
+            dam.q8.swoosh_r(mut x, r0 * n, r1 * n)
         }
         r0 = r1
     }
@@ -311,57 +353,103 @@ pub fn rel_pe(v: f32, dim: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
     out[o + dim - 1] = 1.0f32
 }
 
+/// y[yo + i] += a[ao + i] * b[bo + i] for i < n (a product, then a sum, as the scalar loop; 4 lanes at a time).
+priv fn mul_add(mut y: [f32], yo: u64, a: [f32], ao: u64, b: [f32], bo: u64, n: u64) {
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = std.simd.f32x4.mul(std.simd.f32x4.load_slice(a, ao + i), std.simd.f32x4.load_slice(b, bo + i))
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(y, yo + i), p), mut y, yo + i)
+        i += 4
+    }
+    while i < n {
+        y[yo + i] = y[yo + i] + a[ao + i] * b[bo + i]
+        i += 1
+    }
+}
+
+/// y[yo + i] += s * b[bo + i] for i < n.
+priv fn scale_add(mut y: [f32], yo: u64, s: f32, b: [f32], bo: u64, n: u64) {
+    let sv = std.simd.f32x4.splat(s)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p = std.simd.f32x4.mul(sv, std.simd.f32x4.load_slice(b, bo + i))
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(y, yo + i), p), mut y, yo + i)
+        i += 4
+    }
+    while i < n {
+        y[yo + i] = y[yo + i] + s * b[bo + i]
+        i += 1
+    }
+}
+
+/// Head hh's position projections transposed: pt[c * np + n] = p[n * h * pd + hh * pd + c] (pd x np), so each
+/// query adds pd contiguous runs (model.rs `AttnWeights::apply`).
+priv fn pos_t(p: [f32], np: u64, h: u64, pd: u64, hh: u64) -> Vec<f32> {
+    let pt: Vec<f32> = Vec.filled(pd * np, 0.0f32)
+    for n in 0..np {
+        for c in 0..pd {
+            pt[c * np + n] = p[n * h * pd + hh * pd + c]
+        }
+    }
+    pt
+}
+
 /// x += FF(x).
-priv fn ff_add(ff: FeedForward, mut x: Vec<f32>, t: u64) {
-    let h = ff.inp.apply(x, t)
+priv fn ff_add(ff: FeedForward, mut x: Vec<f32>, t: u64) needs { dam.q8.Kern, std.tasks.Tasks } {
+    let h = ff.inp.run(x, t)
     swoosh_blocks(mut h, t, ff.inp.n, RB, true)
-    let o = ff.out.apply(h, t)
+    let o = ff.out.run(h, t)
     add_into(mut x, o)
 }
 
 /// Attention weights heads x t x t (model.rs `AttnWeights::apply` without cache or mask).
-priv fn attn_weights(a: AttnWeights, x: [f32], t: u64, pe: [f32]) -> Vec<f32> {
+priv fn attn_weights(a: AttnWeights, x: [f32], t: u64, pe: [f32]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let h = a.heads
     let qd = a.qd
     let pd = a.pd
-    let y = a.in_proj.apply(x, t)
+    let y = a.in_proj.run(x, t)
     let w = a.in_proj.n
     let qdim = h * qd
     let np = 2 * t - 1
-    let p = a.pos.apply(pe, np)
-    let out: Vec<f32> = Vec.filled(h * t * t, 0.0f32)
-    let qh: Vec<f32> = Vec.filled(t * qd, 0.0f32)
+    let p = a.pos.run(pe, np)
+    // heads: one task each
+    let hs: Vec<u64> = []
     for hh in 0..h {
+        hs.push(hh)
+    }
+    let per = std.tasks.par_map(hs, { hh =>
+        let qh: Vec<f32> = Vec.filled(t * qd, 0.0f32)
         for i in 0..t {
             for c in 0..qd {
                 qh[i * qd + c] = y[i * w + hh * qd + c]
             }
         }
-        let sc = dam.linear.gemm_nt(qh, t, qd, y, t, w, qdim + hh * qd)
-        let ob = hh * t * t
+        let sc = dam.linear.attn_qk(qh, t, qd, y, t, w, qdim + hh * qd, a.q8)
+        let pt = pos_t(p, np, h, pd, hh)
         for i in 0..t {
             let n0 = t - 1 - i
             for c in 0..pd {
-                let pq = y[i * w + 2 * qdim + hh * pd + c]
-                for j in 0..t {
-                    sc[i * t + j] = sc[i * t + j] + pq * p[(n0 + j) * h * pd + hh * pd + c]
-                }
+                scale_add(mut sc, i * t, y[i * w + 2 * qdim + hh * pd + c], pt, c * np + n0, t)
             }
-            dam.num.softmax(mut sc, i * t, (i + 1) * t)
+            dam.q8.softmax(mut sc, i * t, (i + 1) * t)
         }
-        for i in 0..t * t {
-            out[ob + i] = sc[i]
+        sc
+    })
+    let out: Vec<f32> = Vec.with_capacity(h * t * t)
+    for sc in per {
+        for v in sc {
+            out.push(v)
         }
     }
     out
 }
 
 /// out (t x heads*d): per head, weights (t x tk) times values (tk x heads*d, the head's columns).
-priv fn weighted(wts: [f32], heads: u64, t: u64, tk: u64, v: [f32], d: u64) -> Vec<f32> {
+priv fn weighted(wts: [f32], heads: u64, t: u64, tk: u64, v: [f32], d: u64, q8: bool) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let vd = v.len() / tk
     let out: Vec<f32> = Vec.filled(t * heads * d, 0.0f32)
     for hh in 0..heads {
-        let o = dam.linear.gemm_nn(wts[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d)
+        let o = dam.linear.attn_wv(wts[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d, q8)
         for i in 0..t {
             for c in 0..d {
                 out[i * heads * d + hh * d + c] = o[i * d + c]
@@ -371,47 +459,47 @@ priv fn weighted(wts: [f32], heads: u64, t: u64, tk: u64, v: [f32], d: u64) -> V
     out
 }
 
-priv fn sa_add(sa: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32]) {
-    let v = sa.inp.apply(x, t)
+priv fn sa_add(sa: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32]) needs { dam.q8.Kern, std.tasks.Tasks } {
+    let v = sa.inp.run(x, t)
     let d = sa.inp.n / sa.heads
-    let o = weighted(wts, sa.heads, t, t, v, d)
-    let y = sa.out.apply(o, t)
+    let o = weighted(wts, sa.heads, t, t, v, d, sa.q8)
+    let y = sa.out.run(o, t)
     add_into(mut x, y)
 }
 
-priv fn nonlin_add(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) {
+priv fn nonlin_add(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) needs { dam.q8.Kern, std.tasks.Tasks } {
     let hid = na.hid
-    let z = na.inp.apply(x, t)
+    let z = na.inp.run(x, t)
     let xs: Vec<f32> = Vec.filled(t * hid, 0.0f32)
     for i in 0..t {
         for c in 0..hid {
             xs[i * hid + c] = z[i * 3 * hid + hid + c] * dam.num.tanh(z[i * 3 * hid + c])
         }
     }
-    let o = weighted(wts[0..t * t], 1, t, t, xs, hid)
+    let o = weighted(wts[0..t * t], 1, t, t, xs, hid, na.q8)
     for i in 0..t {
         for c in 0..hid {
             o[i * hid + c] = o[i * hid + c] * z[i * 3 * hid + 2 * hid + c]
         }
     }
-    let y = na.out.apply(o, t)
+    let y = na.out.run(o, t)
     add_into(mut x, y)
 }
 
 /// x += Conv(x), full context (model.rs `Conv::add_to` without cache).
-priv fn conv_add(cv: Conv, mut x: Vec<f32>, t: u64) {
+priv fn conv_add(cv: Conv, mut x: Vec<f32>, t: u64) needs { dam.q8.Kern, std.tasks.Tasks } {
     let none: Vec<f32> = []
     conv_add_c(cv, mut x, t, mut none)
 }
 
 /// x += Conv(x) (model.rs `Conv::add_to`). `cache`: the last kernel/2 rows of gated input before this chunk
 /// (streaming), updated; empty: zeros (full context), left empty.
-priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
+priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) needs { dam.q8.Kern, std.tasks.Tasks } {
     let d = cv.dim
     let k = cv.kernel
     let lp = k / 2
     let half = lp + 1
-    let z = cv.inp.apply(x, t)
+    let z = cv.inp.run(x, t)
     // the causal part reads lp rows of zeros (or the cache), then the gated input
     let pad: Vec<f32> = Vec.filled((lp + t) * d, 0.0f32)
     for i in 0..cache.len() {
@@ -436,11 +524,7 @@ priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
             yo[ro + c] = cv.causal_b[c]
         }
         for u in 0..half {
-            let wo = u * d
-            let po = (i + u) * d
-            for c in 0..d {
-                yo[ro + c] = yo[ro + c] + cv.causal_w[wo + c] * pad[po + c]
-            }
+            mul_add(mut yo, ro, cv.causal_w, u * d, pad, (i + u) * d, d)
         }
         // chunkwise part: centred kernel inside the piece, zero outside, edge-scaled
         let u0 = if lp > i { lp - i } else { 0 }
@@ -449,11 +533,7 @@ priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
             b[c] = cv.chunk_b[c]
         }
         for u in u0..u1 {
-            let wo = u * d
-            let go = g0 + (i + u - lp) * d
-            for c in 0..d {
-                b[c] = b[c] + cv.chunk_w[wo + c] * pad[go + c]
-            }
+            mul_add(mut b, 0, cv.chunk_w, u * d, pad, g0 + (i + u - lp) * d, d)
         }
         let has_l = if t < k { true } else { i < k }
         let has_r = if t < k { true } else { i >= t - k }
@@ -480,11 +560,11 @@ priv fn conv_add_c(cv: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
         }
     }
     swoosh_blocks(mut yo, t, d, RB, false)
-    let y = cv.out.apply(yo, t)
+    let y = cv.out.run(yo, t)
     add_into(mut x, y)
 }
 
-priv fn layer_forward(l: Layer, mut x: Vec<f32>, t: u64, pe: [f32]) {
+priv fn layer_forward(l: Layer, mut x: Vec<f32>, t: u64, pe: [f32]) needs { dam.q8.Kern, std.tasks.Tasks } {
     let orig = x.clone()
     let w = attn_weights(l.attn, x, t, pe)
     ff_add(l.ff1, mut x, t)
@@ -517,7 +597,7 @@ priv fn downsample(x: [f32], t: u64, d: u64, w: [f32]) -> (Vec<f32>, u64) {
     (out, dt)
 }
 
-priv fn run_layers(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { dam.num.Libm } {
+priv fn run_layers(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let np = 2 * t - 1
     let pe: Vec<f32> = Vec.filled(np * pos_dim, 0.0f32)
     for i in 0..np {
@@ -528,7 +608,7 @@ priv fn run_layers(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, pos_dim: u64) ne
     }
 }
 
-priv fn stack_forward(st: Stack, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { dam.num.Libm } {
+priv fn stack_forward(st: Stack, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     if st.ds == 1 {
         run_layers(st.layers, mut x, t, pos_dim)
         return
@@ -551,7 +631,7 @@ priv fn stack_forward(st: Stack, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { 
 
 /// 3x3 convolution of a channels-last image (t x f x cin) by im2col, then SwooshR; `pad` rows of zeros before and
 /// after the output (model.rs `conv3c`).
-priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u64, sf: u64, pf: u64, pad: u64) -> (Vec<f32>, u64, u64) {
+priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u64, sf: u64, pf: u64, pad: u64) -> (Vec<f32>, u64, u64) needs { dam.q8.Kern, std.tasks.Tasks } {
     let to = (t - 3) / st + 1
     let fo = (f + 2 * pf - 3) / sf + 1
     let tb = std.num.max(262_144 / (fo * 9 * cin), 1)
@@ -579,9 +659,9 @@ priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u6
                 }
             }
         }
-        let yb = lin.apply(col, nb * fo)
+        let yb = lin.run(col, nb * fo)
         let yn = yb.len()
-        dam.num.swoosh_r(mut yb, 0, yn)
+        dam.q8.swoosh_r(mut yb, 0, yn)
         let o = (pad + i0) * fo * n
         for i in 0..yb.len() {
             y[o + i] = yb[i]
@@ -592,7 +672,7 @@ priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: dam.linear.Linear, st: u6
 }
 
 /// Convolutions up to ConvNeXt: features (t x 80) -> (t' x 19 x 128) with `pad` zero rows each side.
-priv fn convs(e: Embed, feats: [f32], t: u64, pad: u64) -> (Vec<f32>, u64) {
+priv fn convs(e: Embed, feats: [f32], t: u64, pad: u64) -> (Vec<f32>, u64) needs { dam.q8.Kern, std.tasks.Tasks } {
     let (x0, t0, f0) = conv3(feats, t, 80, 1, e.c0, 1, 1, 1, 0)
     let (x1, t1, f1) = conv3(x0, t0, f0, 8, e.c1, 2, 2, 0, 0)
     let (x2, t2, _) = conv3(x1, t1, f1, 32, e.c2, 1, 2, 0, pad)
@@ -600,7 +680,7 @@ priv fn convs(e: Embed, feats: [f32], t: u64, pad: u64) -> (Vec<f32>, u64) {
 }
 
 /// ConvNeXt over rows (t_in x 19 x 128) giving rows [3, t_in - 3) (model.rs `Embed::convnext`).
-priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> {
+priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let t = t_in - 6
     let row = FW * C3
     let tb = std.num.max(RB / FW, 1)
@@ -629,10 +709,10 @@ priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> {
                 }
             }
         }
-        let h = e.pw1.apply(y, nb * FW)
+        let h = e.pw1.run(y, nb * FW)
         let hn = h.len()
-        dam.num.swoosh_l(mut h, 0, hn)
-        let zb = e.pw2.apply(h, nb * FW)
+        dam.q8.swoosh_l(mut h, 0, hn)
+        let zb = e.pw2.run(h, nb * FW)
         let ro = (3 + i0) * row
         let zo = i0 * row
         for i in 0..zb.len() {
@@ -645,11 +725,11 @@ priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> {
 
 /// Full-context encoder output (te frames at 25 Hz x enc_dim) for fbank features (t x 80) in language `lang`
 /// (model.rs `Model::encode_full` and `Model::encode`).
-pub fn Encoder.encode(enc: Encoder, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) needs { dam.num.Libm } {
+pub fn Encoder.encode(enc: Encoder, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let e = enc.embed
     let (rows, tc) = convs(e, feats, t, 3)
     let xn = convnext(e, rows, tc + 6)
-    let x = e.out.apply(xn, tc)
+    let x = e.out.run(xn, tc)
     norm_apply(e.norm, mut x, tc)
     let lv = enc.lang_vec[lang]
     let d0 = enc.d0
@@ -769,11 +849,11 @@ priv fn cat_cache(mut cache: Vec<f32>, move new: Vec<f32>) -> Vec<f32> {
 
 /// Attention weights heads x t x (left + t) with cached keys (model.rs `AttnWeights::apply`); `masked`: key slots
 /// to ignore (left + t); `pe`: encodings of relative positions -(left + t - 1) ..= t - 1.
-priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, left: u64, masked: [bool], pe: [f32]) -> Vec<f32> {
+priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, left: u64, masked: [bool], pe: [f32]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let h = a.heads
     let qd = a.qd
     let pd = a.pd
-    let y = a.in_proj.apply(x, t)
+    let y = a.in_proj.run(x, t)
     let w = a.in_proj.n
     let qdim = h * qd
     let kn: Vec<f32> = Vec.filled(t * qdim, 0.0f32)
@@ -785,7 +865,7 @@ priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, lef
     let k = cat_cache(mut keys, move kn)
     let tk = left + t
     let np = left + 2 * t - 1
-    let p = a.pos.apply(pe, np)
+    let p = a.pos.run(pe, np)
     let out: Vec<f32> = Vec.filled(h * t * tk, 0.0f32)
     let qh: Vec<f32> = Vec.filled(t * qd, 0.0f32)
     for hh in 0..h {
@@ -794,21 +874,19 @@ priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, lef
                 qh[i * qd + c] = y[i * w + hh * qd + c]
             }
         }
-        let sc = dam.linear.gemm_nt(qh, t, qd, k, tk, qdim, hh * qd)
+        let sc = dam.linear.attn_qk(qh, t, qd, k, tk, qdim, hh * qd, a.q8)
+        let pt = pos_t(p, np, h, pd, hh)
         for i in 0..t {
             let n0 = t - 1 - i
             for c in 0..pd {
-                let pq = y[i * w + 2 * qdim + hh * pd + c]
-                for j in 0..tk {
-                    sc[i * tk + j] = sc[i * tk + j] + pq * p[(n0 + j) * h * pd + hh * pd + c]
-                }
+                scale_add(mut sc, i * tk, y[i * w + 2 * qdim + hh * pd + c], pt, c * np + n0, tk)
             }
             for j in 0..tk {
                 if masked[j] {
                     sc[i * tk + j] = -1000.0f32
                 }
             }
-            dam.num.softmax(mut sc, i * tk, (i + 1) * tk)
+            dam.q8.softmax(mut sc, i * tk, (i + 1) * tk)
         }
         let ob = hh * t * tk
         for i in 0..t * tk {
@@ -818,17 +896,17 @@ priv fn attn_weights_c(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, lef
     out
 }
 
-priv fn sa_add_c(sa: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) {
-    let v = cat_cache(mut cache, sa.inp.apply(x, t))
+priv fn sa_add_c(sa: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) needs { dam.q8.Kern, std.tasks.Tasks } {
+    let v = cat_cache(mut cache, sa.inp.run(x, t))
     let d = sa.inp.n / sa.heads
-    let o = weighted(wts, sa.heads, t, tk, v, d)
-    let y = sa.out.apply(o, t)
+    let o = weighted(wts, sa.heads, t, tk, v, d, sa.q8)
+    let y = sa.out.run(o, t)
     add_into(mut x, y)
 }
 
-priv fn nonlin_add_c(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) {
+priv fn nonlin_add_c(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u64, mut cache: Vec<f32>) needs { dam.q8.Kern, std.tasks.Tasks } {
     let hid = na.hid
-    let z = na.inp.apply(x, t)
+    let z = na.inp.run(x, t)
     let xs: Vec<f32> = Vec.filled(t * hid, 0.0f32)
     for i in 0..t {
         for c in 0..hid {
@@ -836,17 +914,17 @@ priv fn nonlin_add_c(na: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32], tk: u6
         }
     }
     let all = cat_cache(mut cache, move xs)
-    let o = weighted(wts[0..t * tk], 1, t, tk, all, hid)
+    let o = weighted(wts[0..t * tk], 1, t, tk, all, hid, na.q8)
     for i in 0..t {
         for c in 0..hid {
             o[i * hid + c] = o[i * hid + c] * z[i * 3 * hid + 2 * hid + c]
         }
     }
-    let y = na.out.apply(o, t)
+    let y = na.out.run(o, t)
     add_into(mut x, y)
 }
 
-priv fn layer_forward_c(l: Layer, mut x: Vec<f32>, t: u64, mut st: LayerState, left: u64, masked: [bool], pe: [f32]) {
+priv fn layer_forward_c(l: Layer, mut x: Vec<f32>, t: u64, mut st: LayerState, left: u64, masked: [bool], pe: [f32]) needs { dam.q8.Kern, std.tasks.Tasks } {
     let orig = x.clone()
     let tk = left + t
     let w = attn_weights_c(l.attn, x, t, mut st.key, left, masked, pe)
@@ -863,7 +941,7 @@ priv fn layer_forward_c(l: Layer, mut x: Vec<f32>, t: u64, mut st: LayerState, l
     bypass(orig, mut x, l.bypass)
 }
 
-priv fn run_layers_c(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left: u64, masked: [bool], pos_dim: u64) needs { dam.num.Libm } {
+priv fn run_layers_c(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left: u64, masked: [bool], pos_dim: u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let np = left + 2 * t - 1
     let pe: Vec<f32> = Vec.filled(np * pos_dim, 0.0f32)
     for i in 0..np {
@@ -876,7 +954,7 @@ priv fn run_layers_c(layers: Vec<Layer>, mut x: Vec<f32>, t: u64, mut sts: Vec<L
 
 /// One stack over a chunk (model.rs `Stack::forward` with states). `masked_full`: left-context slots at 50 Hz that
 /// hold no audio yet.
-priv fn stack_forward_c(st: Stack, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left_full: u64, masked_full: [bool], pos_dim: u64) needs { dam.num.Libm } {
+priv fn stack_forward_c(st: Stack, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerState>, left_full: u64, masked_full: [bool], pos_dim: u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let left = left_full / st.ds
     let masked: Vec<bool> = []
     for j in 0..left {
@@ -909,7 +987,7 @@ priv fn stack_forward_c(st: Stack, mut x: Vec<f32>, t: u64, mut sts: Vec<LayerSt
 /// The encoder output (te frames at 25 Hz) of one streaming chunk: `feats` the chunk's window of 2 chunk + 13
 /// feature frames; `rows` the front end's last 3 rows of the chunk before (3 x 19 x 128, updated); `processed` the
 /// 50 Hz frames through the encoder before this chunk (model.rs `Stream::chunk` and `Model::encode` with states).
-pub fn Encoder.encode_chunk(enc: Encoder, feats: [f32], win: u64, mut rows: Vec<f32>, mut sts: Vec<Vec<LayerState>>, left: u64, processed: u64, lang: u64) -> (Vec<f32>, u64) needs { dam.num.Libm } {
+pub fn Encoder.encode_chunk(enc: Encoder, feats: [f32], win: u64, mut rows: Vec<f32>, mut sts: Vec<Vec<LayerState>>, left: u64, processed: u64, lang: u64) -> (Vec<f32>, u64) needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let e = enc.embed
     let (x, tc) = convs(e, feats, win, 0)
     let row = FW * C3
@@ -926,7 +1004,7 @@ pub fn Encoder.encode_chunk(enc: Encoder, feats: [f32], win: u64, mut rows: Vec<
     for i in 0..3 * row {
         rows[i] = all[t * row + i]
     }
-    let z = e.out.apply(y, t)
+    let z = e.out.run(y, t)
     norm_apply(e.norm, mut z, t)
     let lv = enc.lang_vec[lang]
     let d0 = enc.d0

@@ -14,6 +14,8 @@ pub struct Linear {
     bias: Vec<f32>
     quantf: bool
     s: Vec<f32>
+    /// integer weights (TinyASR's integer path, dam.q8), `w` then empty; none on the f32 path
+    q: Vec<dam.q8.QW>
 }
 
 /// Panels from W (n x k, row-major).
@@ -34,7 +36,7 @@ priv fn pack(w: [f32], n: u64, k: u64) -> Vec<f32> {
 
 /// A Linear from f32 weights (n x k) and a bias (n values, or none).
 pub fn Linear.from_rows(w: [f32], n: u64, k: u64, move bias: Vec<f32>) -> Linear {
-    Linear { n, k, w: pack(w, n, k), bias, quantf: false, s: [] }
+    Linear { n, k, w: pack(w, n, k), bias, quantf: false, s: [], q: [] }
 }
 
 /// A QuantF Linear: int8 codes (n x k, as f32) with one scale per output row.
@@ -44,7 +46,27 @@ pub fn Linear.from_codes(q: [f32], s: [f32], n: u64, k: u64, move bias: Vec<f32>
     for j in 0..n {
         sp[j] = s[j]
     }
-    Linear { n, k, w: pack(q, n, k), bias, quantf: true, s: sp }
+    Linear { n, k, w: pack(q, n, k), bias, quantf: true, s: sp, q: [] }
+}
+
+/// A Linear on TinyASR's integer path: codes (n x k; int4 in -8..=7), one scale per row and group of `group`
+/// (n x k / group); `wide`: activations at 16 bits (the `QuantF` layers).
+pub fn Linear.from_ints(codes: [i8], scales: [f32], n: u64, k: u64, group: u64, int4: bool, wide: bool, move bias: Vec<f32>) -> Linear needs { dam.q8.Kern } {
+    let qw = dam.q8.new(codes, scales, n, k, group, int4, wide, bias.clone())
+    Linear { n, k, w: [], bias, quantf: false, s: [], q: [qw] }
+}
+
+/// Whether the weights are integer (dam.q8).
+pub fn Linear.is_int(l: Linear) -> bool {
+    !l.q.is_empty()
+}
+
+/// m rows of x -> m rows of n, on whichever path the weights are for.
+pub fn Linear.run(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    if l.q.get_view(0) is .Some(qw) {
+        return qw.apply(x, m)
+    }
+    l.apply(x, m)
 }
 
 /// The 16 starting values of panel jp: the bias (0 past n or without one).
@@ -345,4 +367,21 @@ pub fn gemm_nn(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u6
         panel_rows(a, k, w, jp * k * NR, init, mut out, n, j0, std.num.min(NR, n - j0), 0, m)
     }
     out
+}
+
+/// Attention scores Q K^T: `gemm_nt`, or on TinyASR's integer path (`q8`) its int8 product where it uses one.
+pub fn attn_qk(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64, q8: bool) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    if q8 && dam.q8.qk_int(m, n, k) {
+        return dam.q8.attn_qk(a, m, b, n, k, stride, col0)
+    }
+    gemm_nt(a, m, k, b, n, stride, col0)
+}
+
+/// Attention weights times values: `gemm_nn`, or on TinyASR's integer path (`q8`) its int8 product where it uses
+/// one.
+pub fn attn_wv(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64, q8: bool) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    if q8 && dam.q8.wv_int(m, k) {
+        return dam.q8.attn_wv(a, m, k, b, n, stride, col0)
+    }
+    gemm_nn(a, m, k, b, n, stride, col0)
 }

@@ -270,6 +270,54 @@ pub fn Tzf.per_row(z: Tzf, k: str, kk: u64) -> bool {
     t.int && t.bits == 8 && t.row == kk && t.group == kk
 }
 
+/// Whether tensor `k` (rows of `kk` values) stays integer on TinyASR's integer path: integer codes whose groups
+/// tile each row in steps of 16 (model.rs `linear_named`: `q.row == kk && q.group % 16 == 0`).
+pub fn Tzf.int_grouped(z: Tzf, k: str, kk: u64) -> bool {
+    let .Some(t) = z.tensors.get_view(k) else {
+        return false
+    }
+    t.int && t.row == kk && t.group % 16 == 0
+}
+
+/// The group size of integer tensor `k` (0 for f32) and whether it is int4.
+pub fn Tzf.int_kind(z: Tzf, k: str) -> (u64, bool) {
+    let .Some(t) = z.tensors.get_view(k) else {
+        return (0, false)
+    }
+    if t.int { (t.group, t.bits == 4) } else { (0, false) }
+}
+
+/// Codes of an integer tensor with unpadded rows (rows x kk: int8, or int4 in -8..=7) and the scale of each row and
+/// group (rows x kk / group).
+pub fn Tzf.int_codes(z: Tzf, k: str) -> (Vec<i8>, Vec<f32>) fails { BadModel } {
+    let .Some(t) = z.tensors.get_view(k) else {
+        fail bad("model file: tensor $k is missing")
+    }
+    let b: [u8] = z.data
+    let (n, kk) = shape(t)
+    if !t.int || t.row != kk || kk % t.group != 0 {
+        fail bad("model file: tensor $k is not integer in whole groups")
+    }
+    let q: Vec<i8> = Vec.filled(n * kk, 0i8)
+    if t.bits == 8 {
+        for i in 0..n * kk {
+            q[i] = b[t.off + i].to_i8()
+        }
+    } else {
+        for i in 0..n * kk {
+            let x = b[t.off + i / 2]
+            let nib = if i % 2 == 0 { x & 15 } else { x >> 4 }
+            q[i] = (nib.to_i32() - 8).to_i8()
+        }
+    }
+    let ng = n * kk / t.group
+    let s: Vec<f32> = Vec.with_capacity(ng)
+    for g in 0..ng {
+        s.push(scale_at(b, t, g))
+    }
+    (q, s)
+}
+
 /// Codes of an int8 per-row tensor as f32 (rows x kk), and one scale per row.
 pub fn Tzf.row_codes(z: Tzf, k: str) -> (Vec<f32>, Vec<f32>) fails { BadModel } {
     let .Some(t) = z.tensors.get_view(k) else {
