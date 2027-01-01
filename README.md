@@ -102,7 +102,7 @@ We measured on a MacBook Pro with an M1 Pro and 16 GB of memory. Times cover the
 
 ### Speed and accuracy
 
-We measured word error rate (WER) against transcripts from TurboScribe, a commercial service built on Whisper, after removing diacritics and punctuation and folding letter variants. TurboScribe makes its own mistakes, so use these numbers to compare settings, not as absolute accuracy.
+We measured word error rate (WER) against reference transcripts made with Whisper, after removing diacritics and punctuation and folding letter variants. Whisper makes its own mistakes, so use these numbers to compare settings, not as absolute accuracy.
 
 | Recording | Length | GPU time | CPU time | WER | WER with `--beam 4` |
 |---|---|---|---|---|---|
@@ -125,7 +125,7 @@ WER is for the GPU path; `--cpu` is within a point. Dialect podcasts that mix in
 | Meeting, English with Arabic greetings | 61 min | 41 s | 21 s | 15.7% | 16.0% |
 | Meeting, English with Arabic small talk | 102 min | 61 s | 37 s | 10.8% | 11.0% |
 
-WER here counts English words only, against TurboScribe's English transcript, so the Arabic pieces that `--mix` writes in Arabic count as errors. On Arabic-only recordings (the debate and the TV interview), `--mix` gives exactly the same text as Arabic alone. `--mix` takes 1.5 to 1.7 times as long as one model.
+WER here counts English words only, against the Whisper English transcript, so the Arabic pieces that `--mix` writes in Arabic count as errors. On Arabic-only recordings (the debate and the TV interview), `--mix` gives exactly the same text as Arabic alone. `--mix` takes 1.5 to 1.7 times as long as one model.
 
 ### Matching TinyASR
 
@@ -133,7 +133,7 @@ tinydam's text is byte-identical to TinyASR's Rust program at commit c2e03f2 on 
 
 ### Speakers
 
-Diarization error rate (DER) is the share of speech that is missed, or given to the wrong speaker, measured against TurboScribe's speaker labels with 0.25 s of slack at each change.
+Diarization error rate (DER) is the share of speech that is missed, or given to the wrong speaker, measured against the reference transcripts' speaker labels with 0.25 s of slack at each change.
 
 | Recording | Speakers | Found | DER |
 |---|---|---|---|
