@@ -1,11 +1,13 @@
 /// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given.
-///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--fixed [--batch N]] [--vad-model PATH]
+///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH]
 ///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
 ///     `--cpu` multiplies as TinyASR does by default on this CPU: int8 / int4 weights kept, activations quantized
 ///     to int8 per group (its output, byte for byte); `--f32` widens every weight to f32 instead (TinyASR's
 ///     INT8_DOT=0 path, which the GPU also follows). BLOOD_THREADS caps the threads (all cores by default).
 ///     `--cpu-lanes N` (GPU file mode) also runs N cuttings on the CPU, in f32 so the text is the GPU's, over the
 ///     last TINYDAM_CPU_SHARE percent of the recording (15 by default). Off by default: it gains about 10%.
+///     `--beam N` decodes each piece with TinyASR's TDT beam search of width N (its library default is 4; 1, the
+///     default here, is greedy). Beam 4 is about 1 WER point better, and 8-40% slower on the CPU, 2.4-3.8x on the GPU.
 ///     The recording is cut at pauses by Silero VAD, as TinyASR's file mode does (its only file mode); `--fixed`
 ///     cuts it into plain 20 s pieces instead (phases 1 and 2). `--words` is `--format tsv`: start_ms, end_ms, word.
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
@@ -38,7 +40,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
