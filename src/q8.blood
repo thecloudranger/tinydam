@@ -150,9 +150,7 @@ priv fn product(w: [u8], s: [f32], n: u64, k: u64, g: u64, int4: bool, bias8: [f
             let wd = o.len() / rows
             let c = std.num.min(wd, n - j0)
             for r in 0..rows {
-                for i in 0..c {
-                    out[r * n + j0 + i] = o[r * wd + i]
-                }
+                let _ = std.slice.copy_from(mut out[r * n + j0..r * n + j0 + c], o[r * wd..r * wd + c])
             }
         }
         return out
