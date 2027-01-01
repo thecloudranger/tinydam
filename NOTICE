@@ -10,6 +10,13 @@ TinyASR
   tinydam follows TinyASR's sources as of commit c2e03f2 (29 December 2026):
   https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 
+src/cpu/rlibm.h ports FreeBSD msun maths functions (logf, atanf, sinf, cosf, log, sin, cos, pow), as found in
+Rust's libm crate (MIT OR Apache-2.0), to C:
+  Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved.
+  Developed at SunPro, a Sun Microsystems, Inc. business.
+  Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is
+  preserved.
+
 The model files tinydam reads are TinyASR's models:
   https://huggingface.co/TelegramMessenger/TinyASR
 

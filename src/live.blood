@@ -40,6 +40,8 @@ pub struct Session {
     /// clock held at 0 (the decoding schedule of TinyASR's harness, the same on every machine)
     sim: bool
     t_start: u64
+    /// the start on Kern's clock (the wasm arithmetic: in the browser, std.perf has no clock)
+    t0: f64
     gpu: bool
     partials: bool
     run: Vec<dam.gencoder.Run>
@@ -94,6 +96,7 @@ pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) ->
         li: m.langs[lang].clone(),
         sim,
         t_start: std.perf.now_ns(),
+        t0: if dam.q8.wasm() { dam.q8.Kern.now() } else { 0.0 },
         gpu,
         partials,
         run,
@@ -161,9 +164,12 @@ priv fn nchars(s: str) -> u64 {
     n
 }
 
-priv fn Session.now(s: Session) -> f64 {
+priv fn Session.now(s: Session) -> f64 needs { dam.q8.Kern } {
     if s.sim {
         return 0.0
+    }
+    if dam.q8.wasm() {
+        return dam.q8.Kern.now() - s.t0
     }
     (std.perf.now_ns() - s.t_start).to_f64() / 1e9
 }

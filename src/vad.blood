@@ -241,11 +241,20 @@ pub fn Vad.probs(v: Vad, audio: [f32]) -> Vec<f32> needs { dam.q8.Kern, std.task
 pub fn Vad.flags(v: Vad, audio: [f32], on: f32, off: f32) -> Vec<bool> needs { dam.q8.Kern, std.tasks.Tasks } {
     let nf = (audio.len() + FR - 1) / FR
     let padded = nf * FR
-    let nch = padded / CHUNK
+    if audio.len() == padded {
+        // whole frames already (no copy: a long recording is large)
+        return flags_of(v, audio, nf, on, off)
+    }
     let x: Vec<f32> = Vec.filled(padded, 0.0f32)
     for i in 0..audio.len() {
         x[i] = audio[i]
     }
+    flags_of(v, x, nf, on, off)
+}
+
+/// Vad.flags of nf whole frames x.
+priv fn flags_of(v: Vad, x: [f32], nf: u64, on: f32, off: f32) -> Vec<bool> needs { dam.q8.Kern, std.tasks.Tasks } {
+    let nch = nf * FR / CHUNK
     let st = VadState.new()
     let flags: Vec<bool> = Vec.with_capacity(nf)
     let inside = false

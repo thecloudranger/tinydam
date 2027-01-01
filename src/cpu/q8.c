@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 #include "rlibm.h"
 #include "wnum.h"
@@ -66,6 +67,10 @@ static int kernel_path(void) {
         path = p;
     }
     return path;
+}
+
+double dam_q8_now(void) {
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
 }
 
 int32_t dam_q8_path(void) {

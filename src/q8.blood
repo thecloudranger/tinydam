@@ -13,6 +13,8 @@ pub shareable extern service Kern {
     /// 1: `sdot` kernels, 0: portable C (no dotprod, or TINYDAM_KERNEL=scalar)
     fn path() -> i32 = "dam_q8_path"
     fn force(p: i32) = "dam_q8_force"
+    /// seconds on a steady clock (in the browser, the page's `performance.now()`)
+    fn now() -> f64 = "dam_q8_now"
     fn scale_add(mut y: [f32], yo: u64, s: f32, b: [f32], bo: u64, n: u64) = "dam_q8_scale_add"
     fn max(x: [f32], from: u64, to: u64) -> f32 = "dam_q8_max"
     fn scale(mut x: [f32], from: u64, to: u64, s: f32) = "dam_q8_scale"

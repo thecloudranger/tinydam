@@ -4,7 +4,11 @@ Package {
     entry: "dam.main"
     src: "src"
     ffi: Ffi {
-        symbols: ["dam_libm_*", "dam_mtl_*", "dam_mic_*", "dam_q8_*"]
+        symbols: ["dam_libm_*", "dam_mtl_*", "dam_mic_*", "dam_q8_*", "dam_web_*"]
+        common: Link {
+            c_sources: ["src/cpu/web.c"]
+            c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions"]
+        }
         macos: Link {
             c_sources: ["src/metal/bridge.m", "src/audio/mic.m", "src/cpu/q8.c"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions"]

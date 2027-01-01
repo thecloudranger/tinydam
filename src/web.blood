@@ -1,0 +1,402 @@
+/// tinydam in the browser: the exports of the WebAssembly build (web/build.sh; web/tinydam-worker.js calls them).
+/// One engine per handle: the model, the VAD, at most one live session and one file at a time, and the JSON of the
+/// last call. The JSON has TinyASR's shapes (its C API's event and word arrays; times with 2 decimals), so the page
+/// treats both engines alike. Every call returns a byte count and leaves the JSON in the engine; `dam_web_read`
+/// copies it out.
+namespace dam.web
+
+pub struct FileRun {
+    lang: u64
+    li: dam.text.Lang
+    x: Vec<f32>
+    vf: Vec<bool>
+    st: dam.file.State
+    /// frames the cutting has reached
+    at: u64
+    done: bool
+}
+
+pub struct Engine {
+    model: dam.asr.Model
+    vad: dam.vad.Vad
+    sess: Vec<dam.live.Session>
+    file: Vec<FileRun>
+    /// a recording being handed in (dam_web_file_begin / dam_web_file_push)
+    pcm: Vec<f32>
+    out: Vec<u8>
+}
+
+// ------------------------------------------------------------------------------------------------ JSON
+
+priv fn put_str(mut o: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        o.push(std.text.byte(s, i))
+    }
+}
+
+/// A JSON string as TinyASR writes it: ", \ and newline escaped, other control characters as \u00XX.
+priv fn put_esc(mut o: Vec<u8>, s: str) {
+    let hex = "0123456789abcdef"
+    o.push(34u8)
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 34u8 {
+            put_str(mut o, "\\\"")
+        } else if b == 92u8 {
+            put_str(mut o, "\\\\")
+        } else if b == 10u8 {
+            put_str(mut o, "\\n")
+        } else if b < 32u8 {
+            put_str(mut o, "\\u00")
+            o.push(std.text.byte(hex, (b >> 4).to_u64()))
+            o.push(std.text.byte(hex, (b & 15u8).to_u64()))
+        } else {
+            o.push(b)
+        }
+    }
+    o.push(34u8)
+}
+
+/// v with 2 decimals, rounded half up (TinyASR's `push_fixed`).
+priv fn put_fixed(mut o: Vec<u8>, v: f32) {
+    if !(v.to_f64() * 0.0 == 0.0) {
+        put_str(mut o, "0.00")
+        return
+    }
+    let n = v.to_f64() * 100.0
+    if n < 0.0 {
+        o.push(45u8)
+        n = -n
+    }
+    let sc = (n + 0.5).to_u64()
+    put_str(mut o, "${sc / 100}.")
+    let f = sc % 100
+    o.push(48u8 + (f / 10).to_u8())
+    o.push(48u8 + (f % 10).to_u8())
+}
+
+priv fn put_words(mut o: Vec<u8>, ws: [dam.file.Word]) {
+    o.push(91u8)
+    for i in 0..ws.len() {
+        if i > 0 {
+            o.push(44u8)
+        }
+        put_str(mut o, "{\"text\":")
+        put_esc(mut o, ws[i].text)
+        put_str(mut o, ",\"start\":")
+        put_fixed(mut o, ws[i].start)
+        put_str(mut o, ",\"end\":")
+        put_fixed(mut o, ws[i].end)
+        o.push(125u8)
+    }
+    o.push(93u8)
+}
+
+/// Live events as TinyASR's `events_json`: commits (final words) and partials (open, tail).
+priv fn events_json(evs: [dam.live.Event]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push(91u8)
+    let first = true
+    for e in evs {
+        if e.commit && e.open.is_empty() {
+            continue
+        }
+        if !first {
+            o.push(44u8)
+        }
+        first = false
+        if e.commit {
+            put_str(mut o, "{\"type\":\"commit\",\"words\":")
+            put_words(mut o, e.open)
+        } else {
+            put_str(mut o, "{\"type\":\"partial\",\"open\":")
+            put_words(mut o, e.open)
+            put_str(mut o, ",\"tail\":")
+            put_words(mut o, e.tail)
+        }
+        o.push(125u8)
+    }
+    o.push(93u8)
+    o
+}
+
+/// A message into a caller's buffer, NUL-terminated (cut to fit).
+priv fn put_err(mut err: [u8], s: str) {
+    if err.is_empty() {
+        return
+    }
+    let n = std.num.min(s.len(), err.len() - 1)
+    for i in 0..n {
+        err[i] = std.text.byte(s, i)
+    }
+    err[n] = 0u8
+}
+
+priv fn text_of(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+// ------------------------------------------------------------------------------------------------ engine
+
+priv fn load_engine(move bytes: Vec<u8>, vad: [u8], mut err: [u8]) -> u64 needs { dam.q8.Kern, dam.gpu.Metal } {
+    let v = dam.vad.load(vad) catch {
+        dam.onnx.BadOnnx { what } => {
+            put_err(mut err, "VAD model: $what")
+            return 0
+        }
+    }
+    let m = dam.asr.load_with(move bytes, true, false, true) catch {
+        dam.tzf.BadModel { what } => {
+            put_err(mut err, what)
+            return 0
+        }
+    }
+    let e = Engine { model: m, vad: v, sess: [], file: [], pcm: [], out: [] }
+    match std.hot.try_box_new(move e) {
+        .Ok(h) => h,
+        .Err(_) => {
+            put_err(mut err, "no room for the engine")
+            0
+        }
+    }
+}
+
+/// Room for a model of n bytes, filled a piece at a time with `dam_web_bytes_put` (so the page needs no copy of the
+/// whole file in this memory): a handle, or 0.
+@export("dam_web_bytes_new")
+pub fn web_bytes_new(n: u64) -> u64 {
+    let b: Vec<u8> = Vec.with_capacity(n)
+    match std.hot.try_box_new(move b) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Append bytes to a handle from `dam_web_bytes_new`: 1, or 0 for a bad handle.
+@export("dam_web_bytes_put")
+pub fn web_bytes_put(h: u64, x: [u8]) -> i32 {
+    std.hot.try_with_box_mut(h, { mut b: Vec<u8> =>
+        for v in x {
+            b.push(v)
+        }
+        1i32
+    }) ?? 0
+}
+
+/// The model bytes (a handle from `dam_web_bytes_new`, used up) and Silero VAD bytes (ONNX) -> an engine handle, or
+/// 0 with the reason in err.
+@export("dam_web_load")
+pub fn web_load(bytes: u64, vad: [u8], mut err: [u8]) -> u64 {
+    let .Some(b) = std.hot.try_box_into_inner<Vec<u8>>(bytes) else {
+        put_err(mut err, "no model bytes")
+        return 0
+    }
+    provide { dam.q8.Kern, dam.gpu.Metal } {
+        load_engine(move b, vad, mut err)
+    }
+}
+
+/// The JSON of the last call into out (out.len() bytes at most); the bytes copied.
+@export("dam_web_read")
+pub fn web_read(h: u64, mut out: [u8]) -> u32 {
+    std.hot.try_with_box(h, { e: Engine =>
+        let n = std.num.min(e.out.len(), out.len())
+        for i in 0..n {
+            out[i] = e.out[i]
+        }
+        n.to_u32()
+    }) ?? 0
+}
+
+@export("dam_web_free")
+pub fn web_free(h: u64) {
+    let _ = std.hot.try_box_drop<Engine>(h)
+}
+
+/// Start a live session in language `lang` (a code of the model), beam width `beam` for its full passes;
+/// `sim`: hold the decoding clock at 0. 1, or 0 with the reason in err.
+@export("dam_web_session_new")
+pub fn web_session_new(h: u64, lang: [u8], beam: u32, sim: u32, mut err: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        put_err(mut err, "no such engine")
+        return 0
+    }
+    let ok: i32 = 1
+    provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+        provide { std.tasks.PoolTasks } {
+            let k = e.model.lang(text_of(lang)) catch {
+                dam.asr.BadLang { what } => {
+                    put_err(mut err, what)
+                    ok = 0
+                    0
+                }
+            }
+            if ok == 1 {
+                e.model.beam = std.num.max(beam.to_u64(), 1)
+                e.sess.clear()
+                e.sess.push(dam.live.new(e.model, k, false, sim != 0, true))
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(h, move e)
+    ok
+}
+
+/// Push 16 kHz mono samples into the live session: the byte count of its events' JSON.
+@export("dam_web_session_push")
+pub fn web_session_push(h: u64, pcm: [f32]) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        return 0
+    }
+    provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+        provide { std.tasks.PoolTasks } {
+            if e.sess.is_empty() {
+                e.out = events_json([])
+            } else {
+                let evs = e.sess[0].push(e.model, e.vad, pcm)
+                e.out = events_json(evs)
+            }
+        }
+    }
+    let n = e.out.len().to_u32()
+    let _ = std.hot.try_box_put(h, move e)
+    n
+}
+
+/// End the live session: the byte count of its last events' JSON.
+@export("dam_web_session_finish")
+pub fn web_session_finish(h: u64) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        return 0
+    }
+    provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+        provide { std.tasks.PoolTasks } {
+            if e.sess.is_empty() {
+                e.out = events_json([])
+            } else {
+                let evs = e.sess[0].finish(e.model, e.vad)
+                e.out = events_json(evs)
+                for s in move e.sess {
+                    s.close()
+                }
+                e.sess = []
+            }
+        }
+    }
+    let n = e.out.len().to_u32()
+    let _ = std.hot.try_box_put(h, move e)
+    n
+}
+
+/// Begin handing in a recording of n samples (16 kHz mono), a piece at a time with `dam_web_file_push`: 1, or 0.
+@export("dam_web_file_begin")
+pub fn web_file_begin(h: u64, n: u64) -> i32 {
+    std.hot.try_with_box_mut(h, { mut e: Engine =>
+        e.file.clear()
+        e.pcm = Vec.with_capacity(n)
+        1i32
+    }) ?? 0
+}
+
+/// More samples of the recording being handed in: 1, or 0.
+@export("dam_web_file_push")
+pub fn web_file_push(h: u64, x: [f32]) -> i32 {
+    std.hot.try_with_box_mut(h, { mut e: Engine =>
+        for v in x {
+            e.pcm.push(v)
+        }
+        1i32
+    }) ?? 0
+}
+
+/// Start transcribing the recording handed in, in language `lang`, beam `beam`: 1, or 0 with the reason in err.
+/// The speech flags (Silero VAD) are found here; `dam_web_file_next` then gives the words piece by piece.
+@export("dam_web_file_new")
+pub fn web_file_new(h: u64, lang: [u8], beam: u32, mut err: [u8]) -> i32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        put_err(mut err, "no such engine")
+        return 0
+    }
+    let ok: i32 = 1
+    provide { dam.q8.Kern, dam.num.Libm } {
+        provide { std.tasks.PoolTasks } {
+            let k = e.model.lang(text_of(lang)) catch {
+                dam.asr.BadLang { what } => {
+                    put_err(mut err, what)
+                    ok = 0
+                    0
+                }
+            }
+            if ok == 1 {
+                e.model.beam = std.num.max(beam.to_u64(), 1)
+                // whole 40 ms frames, the last one zero-padded (file.rs `finish`; Vad.flags pads the same way)
+                let x = std.mem.take(mut e.pcm)
+                while x.len() % dam.file.FR != 0 {
+                    x.push(0.0f32)
+                }
+                let vf = e.vad.flags(x, e.model.vad_on, e.model.vad_off)
+                e.file.clear()
+                e.file.push(FileRun { lang: k, li: e.model.langs[k].clone(), x, vf, st: dam.file.State.new(), at: 0, done: false })
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(h, move e)
+    ok
+}
+
+/// The next piece of the recording: the byte count of its words' JSON (an array, maybe empty), or 0 at the end.
+@export("dam_web_file_next")
+pub fn web_file_next(h: u64) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        return 0
+    }
+    let n: u32 = 0
+    provide { dam.q8.Kern, dam.num.Libm } {
+        provide { std.tasks.PoolTasks } {
+            if !e.file.is_empty() {
+                let f = e.file.pop() catch {
+                    std.NotFound { .. } => FileRun { lang: 0, li: e.model.langs[0].clone(), x: [], vf: [], st: dam.file.State.new(), at: 0, done: true }
+                }
+                {
+                    if !f.done {
+                        if dam.file.plan(f.vf, f.st.open0, f.st.ctx) is .Some(p) {
+                            let map = dam.file.kept(f.vf, p.a, p.b)
+                            let toks = dam.file.remap(e.model.piece_tokens(dam.file.audio_of(f.x, map), f.lang), map)
+                            let ws = dam.file.finish(mut f.st, p, toks, e.model.pieces, f.li, f.vf)
+                            f.at = p.b
+                            e.out = []
+                            put_words(mut e.out, ws)
+                            n = e.out.len().to_u32()
+                        } else {
+                            f.done = true
+                            f.at = f.vf.len()
+                        }
+                    }
+                    e.file.push(move f)
+                }
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(h, move e)
+    n
+}
+
+/// How far the file's cutting has reached, in seconds.
+@export("dam_web_file_position")
+pub fn web_file_position(h: u64) -> f32 {
+    std.hot.try_with_box(h, { e: Engine =>
+        if e.file.get_view(0) is .Some(f) {
+            (f.at * dam.file.FR).to_f32() / 16000.0f32
+        } else {
+            0.0f32
+        }
+    }) ?? 0.0f32
+}
+
+/// Drop the file's audio.
+@export("dam_web_file_free")
+pub fn web_file_free(h: u64) {
+    let _ = std.hot.try_with_box_mut(h, { mut e: Engine =>
+        e.file.clear()
+    })
+}
