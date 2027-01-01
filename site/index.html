@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>tinydam: turn Arabic and English speech into text in your browser</title>
+<meta name="description" content="tinydam turns Arabic and English speech into text in your browser. You can record from the microphone or pick a file, and the audio stays on your device.">
+<meta name="theme-color" content="#07050c">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="brand/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="brand/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/plex-arabic-arabic-700.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/plex-arabic-arabic-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+<meta property="og:title" content="tinydam in your browser">
+<meta property="og:description" content="Turn Arabic and English speech into text in your browser.">
+<meta property="og:type" content="website">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="https://github.com/thecloudranger/tinydam" rel="noopener">
+    <img src="brand/logo-dark.png" alt="tinydam" width="196" height="55">
+  </a>
+  <a class="gh" href="https://github.com/thecloudranger/tinydam" rel="noopener" aria-label="tinydam on GitHub">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.19 1.76 1.19 1.03 1.76 2.69 1.25 3.35.96.1-.75.4-1.25.73-1.54-2.56-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.69 5.39-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+    <span>GitHub</span>
+  </a>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="headcard"><h1 dir="rtl" lang="ar">تفريغ الكلام العربي والإنجليزي إلى نص، في&nbsp;متصفحك</h1></div>
+    <p class="en" dir="ltr">Turn Arabic and English speech into text in your browser.</p>
+  </section>
+
+  <section class="card" aria-label="Transcribe">
+    <div class="opts">
+      <div class="opt">
+        <span class="lbl" dir="ltr">Language <span class="ar" lang="ar" dir="rtl">اللغة</span></span>
+        <div id="model" class="seg" role="radiogroup" aria-label="Language">
+          <button type="button" role="radio" data-m="ar" aria-checked="true"><span lang="ar">العربية</span> Arabic</button>
+          <button type="button" role="radio" data-m="en" aria-checked="false">English</button>
+        </div>
+      </div>
+      <div class="opt">
+        <label class="lbl" for="lang" id="langlbl" dir="ltr">Dialect <span class="ar" lang="ar" dir="rtl">اللهجة</span></label>
+        <select id="lang"></select>
+      </div>
+      <div class="opt">
+        <span class="lbl" id="spkname" dir="ltr">Speakers <span class="ar" lang="ar" dir="rtl">المتحدثون</span></span>
+        <button type="button" id="spk" class="switch" role="switch" aria-checked="false" aria-labelledby="spkname"><i aria-hidden="true"></i><span id="spklbl">Off</span></button>
+      </div>
+    </div>
+
+    <div class="bar">
+      <button id="mic" class="rec" disabled aria-label="Record from the microphone">
+        <span class="dot" aria-hidden="true"></span><span id="miclabel">Record</span>
+      </button>
+      <label class="btn file" id="filebtn">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20h14v-2H5v2Zm7-17-6 6 1.4 1.4L11 6.8V17h2V6.8l3.6 3.6L18 9l-6-6Z"/></svg>
+        <span>Transcribe a file</span>
+        <input id="file" type="file" accept="audio/*,video/*,.ogg,.opus,.m4a,.mp3,.wav,.mp4,.mov,.webm" disabled hidden>
+      </label>
+    </div>
+    <p class="hint">Or drop an audio or video file anywhere on the page. <kbd>Space</kbd> starts and stops recording.</p>
+
+    <div id="dl" class="dl" hidden>
+      <div class="dl-row"><span id="dltext">Downloading the speech model (once)</span><span id="dlmb"></span></div>
+      <div class="meter"><i id="dlbar"></i></div>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">Starting the engine…</div>
+
+    <div id="player" class="player" hidden></div>
+
+    <div class="out-wrap">
+      <div id="out" class="out" aria-label="Transcript"><span class="empty">The transcript appears here.</span></div>
+      <div class="tools">
+        <button id="copy" class="tool" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 1H6a2 2 0 0 0-2 2v12h2V3h10V1Zm3 4H10a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16h-9V7h9v14Z"/></svg><span id="copylbl">Copy</span></button>
+        <button id="txt" class="tool" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20h14v-2H5v2Zm7-3 6-6-1.4-1.4L13 13.2V3h-2v10.2L7.4 9.6 6 11l6 6Z"/></svg>.txt</button>
+        <button id="srt" class="tool" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20h14v-2H5v2Zm7-3 6-6-1.4-1.4L13 13.2V3h-2v10.2L7.4 9.6 6 11l6 6Z"/></svg>.srt</button>
+        <button id="clear" class="tool" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7H6v12ZM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4Z"/></svg>Clear</button>
+      </div>
+      <p id="meta" class="meta"></p>
+    </div>
+  </section>
+
+  <section class="how" aria-label="How it works">
+    <figure class="diagram">
+      <svg class="flow wide" viewBox="0 0 600 214" role="img" aria-label="Your audio goes to tinydam in your browser and comes out as text, all on this device">
+        <defs><marker id="ahw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z"/></marker></defs>
+        <g class="node"><circle cx="90" cy="66" r="42"/><g transform="translate(72 48) scale(1.5)"><path class="ico" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></g></g>
+        <text x="90" y="134" class="t1">Your audio</text><text x="90" y="153" class="t2">microphone or file</text>
+        <path class="arrow" d="M146 66H222" marker-end="url(#ahw)"/>
+        <g class="tile"><rect x="250" y="16" width="100" height="100" rx="24"/><image href="brand/apple-touch-icon.png" x="250" y="16" width="100" height="100"/></g>
+        <text x="300" y="134" class="t1">tinydam</text><text x="300" y="153" class="t2">in your browser</text>
+        <path class="arrow" d="M378 66H454" marker-end="url(#ahw)"/>
+        <g class="node"><circle cx="510" cy="66" r="42"/><g transform="translate(492 48) scale(1.5)"><path class="ico" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm-1 7V3.5L18.5 9H13ZM8 13h8v2H8v-2Zm0 4h8v2H8v-2Z"/></g></g>
+        <text x="510" y="134" class="t1">Text</text><text x="510" y="153" class="t2">copy, .txt, .srt</text>
+        <path class="bracket" d="M44 170v8H556v-8"/>
+        <text x="300" y="202" class="t3">on this device · <tspan class="ar" direction="rtl">على جهازك</tspan></text>
+      </svg>
+      <svg class="flow tall" viewBox="0 0 320 396" role="img" aria-label="Your audio goes to tinydam in your browser and comes out as text, all on this device">
+        <defs><marker id="aht" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z"/></marker></defs>
+        <g class="node"><circle cx="80" cy="50" r="36"/><g transform="translate(65 35) scale(1.25)"><path class="ico" d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2Z"/></g></g>
+        <text x="136" y="46" class="t1 l">Your audio</text><text x="136" y="66" class="t2 l">microphone or file</text>
+        <path class="arrow" d="M80 94V128" marker-end="url(#aht)"/>
+        <g class="tile"><rect x="40" y="140" width="80" height="80" rx="19"/><image href="brand/apple-touch-icon.png" x="40" y="140" width="80" height="80"/></g>
+        <text x="136" y="176" class="t1 l">tinydam</text><text x="136" y="196" class="t2 l">in your browser</text>
+        <path class="arrow" d="M80 232V266" marker-end="url(#aht)"/>
+        <g class="node"><circle cx="80" cy="314" r="36"/><g transform="translate(65 299) scale(1.25)"><path class="ico" d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm-1 7V3.5L18.5 9H13ZM8 13h8v2H8v-2Zm0 4h8v2H8v-2Z"/></g></g>
+        <text x="136" y="310" class="t1 l">Text</text><text x="136" y="330" class="t2 l">copy, .txt, .srt</text>
+        <path class="bracket" d="M24 356v8H296v-8"/>
+        <text x="160" y="388" class="t3">on this device · <tspan class="ar" direction="rtl">على جهازك</tspan></text>
+      </svg>
+    </figure>
+    <ul class="facts">
+      <li><b>No upload</b><span>The audio stays on this device.</span></li>
+      <li><b>Standard Arabic and 11 dialects</b><span>The English model also takes Spanish, Italian and Portuguese.</span></li>
+      <li><b>Works offline</b><span>Each model downloads once and stays in the browser: 31&nbsp;MB for Arabic, 32&nbsp;MB for English.</span></li>
+      <li><b>Speaker labels</b><span>A 14&nbsp;MB speaker model marks who said each part.</span></li>
+    </ul>
+  </section>
+</main>
+
+<div id="drophint" class="drophint" hidden><span>Drop the file to transcribe it</span></div>
+
+<footer class="foot">
+  <p>tinydam follows TinyASR by Telegram. Speech models: <a href="https://huggingface.co/TelegramMessenger/TinyASR" rel="noopener">TinyASR</a>. Speaker model: CAM++ from <a href="https://github.com/modelscope/3D-Speaker" rel="noopener">3D-Speaker</a>. Apache-2.0.</p>
+  <p class="links"><a href="https://github.com/thecloudranger/tinydam" rel="noopener">Source on GitHub</a><a href="https://github.com/thecloudranger/tinydam/releases/latest" rel="noopener">Latest release</a><span>Inspired by Blood ports of TinyASR</span></p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

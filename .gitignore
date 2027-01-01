@@ -12,3 +12,5 @@ media/
 .DS_Store
 __pycache__/
 web/dist/
+# the demo page's own speaker model is served from site/models
+!site/models/
