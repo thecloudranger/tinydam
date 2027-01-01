@@ -17,6 +17,7 @@
 // and the M1 has no i8mm, so there is no `smmla` kernel here.
 
 #include <arm_neon.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -485,4 +486,134 @@ float dam_q8_softmax_exp(float *x, size_t nx, uint64_t from, uint64_t n, float m
         s3 = vaddq_f32(s3, e3);
     }
     return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+
+// y[yo + i] += a[ao + i] * b[bo + i], i < n: a product, then a sum (never fused), as the scalar loop
+void dam_q8_mul_add(float *y, size_t ny, uint64_t yo, const float *a, size_t na, uint64_t ao, const float *b,
+                    size_t nb, uint64_t bo, uint64_t n) {
+#pragma clang fp contract(off)
+    need(yo + n <= ny && ao + n <= na && bo + n <= nb);
+    float *py = y + yo;
+    const float *pa = a + ao, *pb = b + bo;
+    uint64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        vst1q_f32(py + i, vaddq_f32(vld1q_f32(py + i), vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))));
+        vst1q_f32(py + i + 4, vaddq_f32(vld1q_f32(py + i + 4), vmulq_f32(vld1q_f32(pa + i + 4), vld1q_f32(pb + i + 4))));
+    }
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(py + i, vaddq_f32(vld1q_f32(py + i), vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))));
+    }
+    for (; i < n; i++) {
+        py[i] = py[i] + pa[i] * pb[i];
+    }
+}
+
+// y[yo + i] += s * b[bo + i], i < n (product, then sum)
+void dam_q8_scale_add(float *y, size_t ny, uint64_t yo, float s, const float *b, size_t nb, uint64_t bo, uint64_t n) {
+#pragma clang fp contract(off)
+    need(yo + n <= ny && bo + n <= nb);
+    float *py = y + yo;
+    const float *pb = b + bo;
+    float32x4_t vs = vdupq_n_f32(s);
+    uint64_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(py + i, vaddq_f32(vld1q_f32(py + i), vmulq_f32(vs, vld1q_f32(pb + i))));
+    }
+    for (; i < n; i++) {
+        py[i] = py[i] + s * pb[i];
+    }
+}
+
+// the largest of x[from .. to]
+float dam_q8_max(const float *x, size_t nx, uint64_t from, uint64_t to) {
+    need(from <= to && to <= nx);
+    float m = -FLT_MAX;
+    uint64_t i = from;
+    if (to - from >= 4) {
+        float32x4_t vm = vdupq_n_f32(-FLT_MAX);
+        for (; i + 4 <= to; i += 4) {
+            vm = vmaxq_f32(vm, vld1q_f32(x + i));
+        }
+        m = vmaxvq_f32(vm);
+    }
+    for (; i < to; i++) {
+        if (x[i] > m) {
+            m = x[i];
+        }
+    }
+    return m;
+}
+
+// x[from .. to] *= s
+void dam_q8_scale(float *x, size_t nx, uint64_t from, uint64_t to, float s) {
+    need(from <= to && to <= nx);
+    float32x4_t vs = vdupq_n_f32(s);
+    uint64_t i = from;
+    for (; i + 4 <= to; i += 4) {
+        vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), vs));
+    }
+    for (; i < to; i++) {
+        x[i] = x[i] * s;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ f32 GEMM panel
+
+// rows r0..r1 of x (k each) times one 16-wide panel (w[base..], k x 16, column c of step p at base + p*16 + c) into
+// out columns j0..j0 + cols (row stride n): acc starts at init (the bias), acc = fma(x, w, acc) for p = 0..k
+void dam_q8_panel(const float *x, size_t nx, uint64_t k, const float *w, size_t nw, uint64_t base, const float *init,
+                   size_t ni, float *out, size_t nout, uint64_t n, uint64_t j0, uint64_t cols, uint64_t r0, uint64_t r1) {
+    need(ni >= 16 && cols <= 16 && r1 * k <= nx && base + k * 16 <= nw && (r1 == 0 || (r1 - 1) * n + j0 + cols <= nout));
+    float32x4_t i0 = vld1q_f32(init), i1 = vld1q_f32(init + 4), i2 = vld1q_f32(init + 8), i3 = vld1q_f32(init + 12);
+    const float *pw = w + base;
+    float tmp[16];
+    uint64_t r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        float32x4_t a[4][4];
+        for (int q = 0; q < 4; q++) {
+            a[q][0] = i0;
+            a[q][1] = i1;
+            a[q][2] = i2;
+            a[q][3] = i3;
+        }
+        const float *xa = x + r * k;
+        for (uint64_t p = 0; p < k; p++) {
+            const float *o = pw + p * 16;
+            float32x4_t w0 = vld1q_f32(o), w1 = vld1q_f32(o + 4), w2 = vld1q_f32(o + 8), w3 = vld1q_f32(o + 12);
+            for (int q = 0; q < 4; q++) {
+                float32x4_t xv = vdupq_n_f32(xa[q * k + p]);
+                a[q][0] = vfmaq_f32(a[q][0], xv, w0);
+                a[q][1] = vfmaq_f32(a[q][1], xv, w1);
+                a[q][2] = vfmaq_f32(a[q][2], xv, w2);
+                a[q][3] = vfmaq_f32(a[q][3], xv, w3);
+            }
+        }
+        for (int q = 0; q < 4; q++) {
+            float *d = cols == 16 ? out + (r + q) * n + j0 : tmp;
+            vst1q_f32(d, a[q][0]);
+            vst1q_f32(d + 4, a[q][1]);
+            vst1q_f32(d + 8, a[q][2]);
+            vst1q_f32(d + 12, a[q][3]);
+            if (cols != 16) {
+                memcpy(out + (r + q) * n + j0, tmp, cols * sizeof(float));
+            }
+        }
+    }
+    for (; r < r1; r++) {
+        float32x4_t a0 = i0, a1 = i1, a2 = i2, a3 = i3;
+        const float *xa = x + r * k;
+        for (uint64_t p = 0; p < k; p++) {
+            const float *o = pw + p * 16;
+            float32x4_t xv = vdupq_n_f32(xa[p]);
+            a0 = vfmaq_f32(a0, xv, vld1q_f32(o));
+            a1 = vfmaq_f32(a1, xv, vld1q_f32(o + 4));
+            a2 = vfmaq_f32(a2, xv, vld1q_f32(o + 8));
+            a3 = vfmaq_f32(a3, xv, vld1q_f32(o + 12));
+        }
+        vst1q_f32(tmp, a0);
+        vst1q_f32(tmp + 4, a1);
+        vst1q_f32(tmp + 8, a2);
+        vst1q_f32(tmp + 12, a3);
+        memcpy(out + r * n + j0, tmp, cols * sizeof(float));
+    }
 }

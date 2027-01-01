@@ -66,7 +66,7 @@ pub fn Linear.run(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { dam.q8.Kern, 
     if l.q.get_view(0) is .Some(qw) {
         return qw.apply(x, m)
     }
-    l.apply(x, m)
+    l.apply_k(x, m)
 }
 
 /// The 16 starting values of panel jp: the bias (0 past n or without one).
@@ -99,6 +99,13 @@ priv fn put(v0: simd<f32, 4>, v1: simd<f32, 4>, v2: simd<f32, 4>, v3: simd<f32, 
 }
 
 /// Rows r0..r1 of x (k each) times one panel (w[base..], k x 16) into out columns j0..j0 + cols (row stride n).
+priv fn panel_rows_k(x: [f32], k: u64, w: [f32], base: u64, init: [f32; 16], mut out: [f32], n: u64, j0: u64, cols: u64, r0: u64, r1: u64) needs { dam.q8.Kern } {
+    if r1 > r0 {
+        dam.q8.Kern.panel(x, k, w, base, init, mut out, n, j0, cols, r0, r1)
+    }
+}
+
+/// panel_rows in Blood (the same operations as the C panel_rows_k, which the tests check against it).
 priv fn panel_rows(x: [f32], k: u64, w: [f32], base: u64, init: [f32; 16], mut out: [f32], n: u64, j0: u64, cols: u64, r0: u64, r1: u64) {
     let i0 = std.simd.f32x4.load_slice(init, 0)
     let i1 = std.simd.f32x4.load_slice(init, 4)
@@ -320,11 +327,51 @@ pub fn Linear.panels_into(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut o
     }
 }
 
+/// The same with the C panel.
+pub fn Linear.panels_into_k(l: Linear, x: [f32], m: u64, jp0: u64, jp1: u64, mut out: [f32]) needs { dam.q8.Kern } {
+    let k = l.k
+    let scratch: Vec<f32> = if l.quantf && m > 8 { Vec.filled(k * NR, 0.0f32) } else { [] }
+    // one row (the decoder's steps): four whole panels at a time
+    let start = jp0
+    if m == 1 {
+        while start + 4 <= jp1 && (start + 4) * NR <= l.n {
+            row_panels4(l, x, start, mut out, l.quantf)
+            start += 4
+        }
+    }
+    for jp in start..jp1 {
+        let init = panel_init(l, jp)
+        let j0 = jp * NR
+        let cols = std.num.min(NR, l.n - j0)
+        if !l.quantf {
+            panel_rows_k(x, k, l.w, jp * k * NR, init, mut out, l.n, j0, cols, 0, m)
+        } else if m <= 8 {
+            panel_rows_q8(l, x, jp, init, mut out, 0, m)
+        } else {
+            let base = jp * k * NR
+            for p in 0..k {
+                for c in 0..NR {
+                    scratch[p * NR + c] = l.w[base + p * NR + c] * l.s[j0 + c]
+                }
+            }
+            panel_rows_k(x, k, scratch, 0, init, mut out, l.n, j0, cols, 0, m)
+        }
+    }
+}
+
 /// m rows of x (k each) -> m rows of n.
 pub fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
     let np = (l.n + NR - 1) / NR
     l.panels_into(x, m, 0, np, mut out)
+    out
+}
+
+/// The same with the C panel.
+pub fn Linear.apply_k(l: Linear, x: [f32], m: u64) -> Vec<f32> needs { dam.q8.Kern } {
+    let out: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
+    let np = (l.n + NR - 1) / NR
+    l.panels_into_k(x, m, 0, np, mut out)
     out
 }
 
@@ -349,6 +396,26 @@ pub fn gemm_nt(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u6
     out
 }
 
+/// The same with the C panel.
+pub fn gemm_nt_k(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64) -> Vec<f32> needs { dam.q8.Kern } {
+    let np = (n + NR - 1) / NR
+    let w: Vec<f32> = Vec.filled(np * k * NR, 0.0f32)
+    for j in 0..n {
+        let base = (j / NR) * k * NR + j % NR
+        let src = j * stride + col0
+        for p in 0..k {
+            w[base + p * NR] = b[src + p]
+        }
+    }
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let init: [f32; 16] = [0.0f32; 16]
+    for jp in 0..np {
+        let j0 = jp * NR
+        panel_rows_k(a, k, w, jp * k * NR, init, mut out, n, j0, std.num.min(NR, n - j0), 0, m)
+    }
+    out
+}
+
 /// out (m x n) = a (m x k) times b where b is k rows holding n values at column `col0` in rows of `stride`:
 /// TinyASR's `gemm_attn_wv` on its f32 path.
 pub fn gemm_nn(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64) -> Vec<f32> {
@@ -369,12 +436,31 @@ pub fn gemm_nn(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u6
     out
 }
 
+/// The same with the C panel.
+pub fn gemm_nn_k(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64) -> Vec<f32> needs { dam.q8.Kern } {
+    let np = (n + NR - 1) / NR
+    let w: Vec<f32> = Vec.filled(np * k * NR, 0.0f32)
+    for p in 0..k {
+        let src = p * stride + col0
+        for j in 0..n {
+            w[(j / NR) * k * NR + p * NR + j % NR] = b[src + j]
+        }
+    }
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let init: [f32; 16] = [0.0f32; 16]
+    for jp in 0..np {
+        let j0 = jp * NR
+        panel_rows_k(a, k, w, jp * k * NR, init, mut out, n, j0, std.num.min(NR, n - j0), 0, m)
+    }
+    out
+}
+
 /// Attention scores Q K^T: `gemm_nt`, or on TinyASR's integer path (`q8`) its int8 product where it uses one.
 pub fn attn_qk(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u64, q8: bool) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     if q8 && dam.q8.qk_int(m, n, k) {
         return dam.q8.attn_qk(a, m, b, n, k, stride, col0)
     }
-    gemm_nt(a, m, k, b, n, stride, col0)
+    gemm_nt_k(a, m, k, b, n, stride, col0)
 }
 
 /// Attention weights times values: `gemm_nn`, or on TinyASR's integer path (`q8`) its int8 product where it uses
@@ -383,5 +469,32 @@ pub fn attn_wv(a: [f32], m: u64, k: u64, b: [f32], n: u64, stride: u64, col0: u6
     if q8 && dam.q8.wv_int(m, k) {
         return dam.q8.attn_wv(a, m, k, b, n, stride, col0)
     }
-    gemm_nn(a, m, k, b, n, stride, col0)
+    gemm_nn_k(a, m, k, b, n, stride, col0)
+}
+
+test "the C f32 panel gives the Blood panel's bits" {
+    provide { dam.q8.Kern } {
+        for (m, k, cols) in [(1u64, 7u64, 16u64), (6, 33, 16), (9, 64, 5), (4, 1, 11)] {
+            let x: Vec<f32> = []
+            for i in 0..m * k {
+                x.push(((i * 37 % 101).to_f32() - 50.0f32) * 0.013f32)
+            }
+            let w: Vec<f32> = []
+            for i in 0..k * NR {
+                w.push(((i * 53 % 97).to_f32() - 48.0f32) * 0.021f32)
+            }
+            let init: [f32; 16] = [0.0f32; 16]
+            for c in 0..16 {
+                init[c] = c.to_f32() * 0.1f32 - 0.7f32
+            }
+            let n: u64 = 24
+            let a: Vec<f32> = Vec.filled(m * n, 9.0f32)
+            let b: Vec<f32> = Vec.filled(m * n, 9.0f32)
+            panel_rows_k(x, k, w, 0, init, mut a, n, 3, cols, 0, m)
+            panel_rows(x, k, w, 0, init, mut b, n, 3, cols, 0, m)
+            for i in 0..m * n {
+                assert a[i].to_bits() == b[i].to_bits()
+            }
+        }
+    }
 }

@@ -1,9 +1,11 @@
 /// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given.
-///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32]] [--fixed [--batch N]] [--vad-model PATH]
+///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--fixed [--batch N]] [--vad-model PATH]
 ///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
 ///     `--cpu` multiplies as TinyASR does by default on this CPU: int8 / int4 weights kept, activations quantized
 ///     to int8 per group (its output, byte for byte); `--f32` widens every weight to f32 instead (TinyASR's
 ///     INT8_DOT=0 path, which the GPU also follows). BLOOD_THREADS caps the threads (all cores by default).
+///     `--cpu-lanes N` (GPU file mode) also runs N cuttings on the CPU, in f32 so the text is the GPU's, over the
+///     last TINYDAM_CPU_SHARE percent of the recording (15 by default). Off by default: it gains about 10%.
 ///     The recording is cut at pauses by Silero VAD, as TinyASR's file mode does (its only file mode); `--fixed`
 ///     cuts it into plain 20 s pieces instead (phases 1 and 2). `--words` is `--format tsv`: start_ms, end_ms, word.
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
@@ -36,7 +38,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32]] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -421,6 +423,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let pos: Vec<str> = []
     let lang = ""
     let cpu = false
+    let cpu_lanes: u64 = 0
     let f32_path = false
     let fixed = false
     let vad_model = ""
@@ -472,6 +475,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         } else if args[i] == "--f32" {
             f32_path = true
             i += 1
+        } else if args[i] == "--cpu-lanes" && i + 1 < args.len() {
+            cpu_lanes = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if cpu_lanes == 0 || cpu_lanes > 16 {
+                std.sys.Stdio.eprintln("tinydam: --cpu-lanes takes 1..16")
+                return 2
+            }
+            i += 2
         } else if args[i] == "--fixed" {
             fixed = true
             i += 1
@@ -611,7 +624,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let mb = std.sys.Fs.read(pos[1])?
     let cmb = if cmd == "compare" || cmd == "stream-tokens" { mb.clone() } else { [] }
     let loaded = try {
-        if use_gpu { dam.asr.load_gpu(move mb)? } else { dam.asr.load(move mb, !f32_path)? }
+        if use_gpu && cpu_lanes > 0 { dam.asr.load_with(move mb, true, true, false)? } else if use_gpu { dam.asr.load_gpu(move mb)? } else { dam.asr.load(move mb, !f32_path)? }
     } catch {
         dam.tzf.BadModel { what } => {
             std.sys.Stdio.eprintln("tinydam: $what")
@@ -672,7 +685,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t1 = std.perf.now_ns()
     let tm = dam.asr.Times.new()
-    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none(), start: std.num.parse_u64(std.sys.Env.var("TINYDAM_START") ?? "0") ?? 0, trace: std.sys.Env.var("TINYDAM_TRACE").is_some(), chains: std.num.parse_u64(std.sys.Env.var("TINYDAM_CHAINS") ?? "0") ?? 0 }
+    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none(), start: std.num.parse_u64(std.sys.Env.var("TINYDAM_START") ?? "0") ?? 0, trace: std.sys.Env.var("TINYDAM_TRACE").is_some(), chains: std.num.parse_u64(std.sys.Env.var("TINYDAM_CHAINS") ?? "0") ?? 0, cpu_lanes, cpu_share: std.num.parse_u64(std.sys.Env.var("TINYDAM_CPU_SHARE") ?? "15") ?? 15 }
     if fixed {
         if format != "text" {
             std.sys.Stdio.eprintln("tinydam: word times need the VAD cuts (drop --fixed)")

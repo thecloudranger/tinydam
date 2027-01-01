@@ -354,32 +354,13 @@ pub fn rel_pe(v: f32, dim: u64, mut out: [f32], o: u64) needs { dam.num.Libm } {
 }
 
 /// y[yo + i] += a[ao + i] * b[bo + i] for i < n (a product, then a sum, as the scalar loop; 4 lanes at a time).
-priv fn mul_add(mut y: [f32], yo: u64, a: [f32], ao: u64, b: [f32], bo: u64, n: u64) {
-    let i: u64 = 0
-    while i + 4 <= n {
-        let p = std.simd.f32x4.mul(std.simd.f32x4.load_slice(a, ao + i), std.simd.f32x4.load_slice(b, bo + i))
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(y, yo + i), p), mut y, yo + i)
-        i += 4
-    }
-    while i < n {
-        y[yo + i] = y[yo + i] + a[ao + i] * b[bo + i]
-        i += 1
-    }
+priv fn mul_add(mut y: [f32], yo: u64, a: [f32], ao: u64, b: [f32], bo: u64, n: u64) needs { dam.q8.Kern } {
+    dam.q8.Kern.mul_add(mut y, yo, a, ao, b, bo, n)
 }
 
 /// y[yo + i] += s * b[bo + i] for i < n.
-priv fn scale_add(mut y: [f32], yo: u64, s: f32, b: [f32], bo: u64, n: u64) {
-    let sv = std.simd.f32x4.splat(s)
-    let i: u64 = 0
-    while i + 4 <= n {
-        let p = std.simd.f32x4.mul(sv, std.simd.f32x4.load_slice(b, bo + i))
-        std.simd.f32x4.store_slice(std.simd.f32x4.add(std.simd.f32x4.load_slice(y, yo + i), p), mut y, yo + i)
-        i += 4
-    }
-    while i < n {
-        y[yo + i] = y[yo + i] + s * b[bo + i]
-        i += 1
-    }
+priv fn scale_add(mut y: [f32], yo: u64, s: f32, b: [f32], bo: u64, n: u64) needs { dam.q8.Kern } {
+    dam.q8.Kern.scale_add(mut y, yo, s, b, bo, n)
 }
 
 /// Head hh's position projections transposed: pt[c * np + n] = p[n * h * pd + hh * pd + c] (pd x np), so each
@@ -702,9 +683,7 @@ priv fn convnext(e: Embed, rows: [f32], t_in: u64) -> Vec<f32> needs { dam.q8.Ke
                         let ff = f + df - 3
                         let wo = (dt * 7 + df) * C3
                         let xo = (i + dt) * row + ff * C3
-                        for c in 0..C3 {
-                            y[a + c] = y[a + c] + e.dw_w[wo + c] * rows[xo + c]
-                        }
+                        mul_add(mut y, a, e.dw_w, wo, rows, xo, C3)
                     }
                 }
             }
