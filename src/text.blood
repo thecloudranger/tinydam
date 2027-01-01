@@ -373,6 +373,23 @@ pub fn open_end(w: str, lang: Lang) -> bool {
     !is_end(w, lang) || (w.ends_with(fs) && !w.ends_with("..."))
 }
 
+/// The last word of the audio closed by the end-of-turn head (session.rs `close`): its full stops and trailing marks
+/// off, then a full stop if the speaker had finished, else "...".
+pub fn close_turn(w: str, finished: bool, lang: Lang) -> str {
+    let cs = chars_of(w)
+    let n = cs.len()
+    while n > 0 && cs[n - 1] == lang.full_stop {
+        n -= 1
+    }
+    let s = trim_trail(str_of(cs[0..n]), lang)
+    if finished {
+        std.text.push_scalar(mut s, lang.full_stop)
+    } else {
+        s = "$s..."
+    }
+    s
+}
+
 /// Lower case, letters and digits only (text.rs `norm`, to compare words).
 pub fn norm(w: str) -> str {
     let s = ""
@@ -426,4 +443,12 @@ test "word spans" {
     let (a0, b0) = sp[0]
     let (a1, b1) = sp[1]
     assert a0 == 0.68f32 && b0 == 0.72f32 && a1 == 0.88f32 && b1 == 1.12f32
+}
+
+test "the end-of-turn head closes the last word" {
+    let li = Lang { code: "en", full_stop: 0x2e, quotes: .None, ends: [], trim: [] }
+    assert close_turn("here", true, li) == "here."
+    assert close_turn("here.", false, li) == "here..."
+    assert close_turn("here,", true, li) == "here."
+    assert close_turn("so..", true, li) == "so."
 }

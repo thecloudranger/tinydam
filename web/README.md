@@ -22,6 +22,11 @@ the finish events end with a `speakers` event giving the final label of every co
 `tinydam transcribe --speakers` and `tinydam live --speakers` compute with `TINYDAM_KERNEL=wasm` (CAM++ then runs in
 the C kernels of `src/cpu/spk.h`, a multiply and then an add per step, the same on any number of threads).
 
+Models with the end-of-turn head (the English model `en-es-it-pt.tzf`): the head's cuts in a file depend on how much
+of it has been heard, so `dam_web_file_next` cuts the recording as TinyASR's page worker feeds it, 5 s at a time with
+the pieces taken after each (`FEED` in `src/web.blood`). Natively, `TINYDAM_FEED=80000 tinydam transcribe ...` does the
+same, for checks; without it a file is cut as heard whole, as TinyASR's `Transcription` fed all at once.
+
 The threaded build links with `web/wasm-ld-mt.sh` (needs `wasm-ld` from LLVM 23, e.g. Homebrew's `lld`).
 
 ## Checks in Node

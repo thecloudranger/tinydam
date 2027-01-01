@@ -399,6 +399,10 @@ pub fn web_session_finish(h: u64) -> u32 {
     n
 }
 
+/// Samples per push of TinyASR's page worker in file mode (5 s): with the end-of-turn head the cuts depend on what
+/// has been heard, so the recording is cut as if handed in so, the pieces taken after each push.
+const FEED: u64 = 80000
+
 /// Begin handing in a recording of n samples (16 kHz mono), a piece at a time with `dam_web_file_push`: 1, or 0.
 @export("dam_web_file_begin")
 pub fn web_file_begin(h: u64, n: u64) -> i32 {
@@ -448,7 +452,9 @@ pub fn web_file_new(h: u64, lang: [u8], beam: u32, mut err: [u8]) -> i32 {
                 }
                 let vf = e.vad.flags(x, e.model.vad_on, e.model.vad_off)
                 e.file.clear()
-                e.file.push(FileRun { lang: k, li: e.model.langs[k].clone(), x, vf, st: dam.file.State.new(), at: 0, done: false, n0, words: [] })
+                let st = dam.file.State.new()
+                st.eof = false
+                e.file.push(FileRun { lang: k, li: e.model.langs[k].clone(), x, vf, st, at: 0, done: false, n0, words: [] })
             }
         }
     }
@@ -463,14 +469,30 @@ pub fn web_file_next(h: u64) -> u32 {
         return 0
     }
     let n: u32 = 0
-    provide { dam.q8.Kern, dam.num.Libm } {
+    provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
         provide { std.tasks.PoolTasks } {
             if !e.file.is_empty() {
                 let f = e.file.pop() catch {
                     std.NotFound { .. } => FileRun { lang: 0, li: e.model.langs[0].clone(), x: [], vf: [], st: dam.file.State.new(), at: 0, done: true, n0: 0, words: [] }
                 }
                 {
-                    if !f.done {
+                    if !f.done && e.model.has_head() {
+                        // the end-of-turn head cuts the pieces (dam.asr.Model.next_piece)
+                        let r = e.model.run()
+                        let tm = dam.asr.Times.new()
+                        if e.model.next_piece(mut r, f.x, f.vf, mut f.st, f.lang, false, FEED, f.n0, mut tm) is .Some((b, ws)) {
+                            f.at = b
+                            e.out = []
+                            put_words(mut e.out, ws)
+                            for w in ws {
+                                f.words.push(w.clone())
+                            }
+                            n = e.out.len().to_u32()
+                        } else {
+                            f.done = true
+                            f.at = f.vf.len()
+                        }
+                    } else if !f.done {
                         if dam.file.plan(f.vf, f.st.open0, f.st.ctx) is .Some(p) {
                             let map = dam.file.kept(f.vf, p.a, p.b)
                             let toks = dam.file.remap(e.model.piece_tokens(dam.file.audio_of(f.x, map), f.lang), map)

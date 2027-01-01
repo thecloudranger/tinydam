@@ -1,0 +1,111 @@
+/// The end-of-turn head (port of model.rs `Head`, eou_head.py): P(the speaker has finished) from the last K encoder
+/// frames of a full pass (attention pooled, and the last one) and the decoder output after the text's tokens.
+/// Optional in the model file (the English model has one, the Arabic model none). On the integer path its layers
+/// stay integer, as the encoder's.
+namespace dam.head
+
+/// Encoder frames the head reads (model.rs `HEAD_K`).
+pub const K: u64 = 50
+
+pub struct Head {
+    e: dam.linear.Linear
+    /// K x hidden
+    pos: Vec<f32>
+    att: dam.linear.Linear
+    d: dam.linear.Linear
+    out0: dam.linear.Linear
+    out2: dam.linear.Linear
+}
+
+/// The head of the model file (none when it has none): `enc_dim` the encoder output width, `dec_dim` the decoder's.
+pub fn load(z: dam.tzf.Tzf, q8: bool, enc_dim: u64, dec_dim: u64) -> Vec<Head> needs { dam.q8.Kern } fails { dam.tzf.BadModel } {
+    if !z.has("eou_head.e.0.weight") {
+        return []
+    }
+    let bad = dam.tzf.BadModel { what: "model file: the end-of-turn head has an unexpected shape" }
+    let e = dam.encoder.load_linear(z, q8, "eou_head.e.0", true)?
+    let hd = e.n
+    let d = dam.encoder.load_linear(z, q8, "eou_head.d.0", true)?
+    let out0 = dam.encoder.load_linear(z, q8, "eou_head.out.0", true)?
+    let att = dam.encoder.load_linear(z, q8, "eou_head.att", true)?
+    let out2 = dam.encoder.load_linear(z, q8, "eou_head.out.2", true)?
+    if e.k != enc_dim || d.k != dec_dim || out0.k != 2 * hd + d.n || att.n != 1 || att.k != hd || out2.k != out0.n || out2.n < 1 {
+        fail bad
+    }
+    let pos = z.vec("eou_head.pos", K * hd)?
+    [Head { e, pos, att, d, out0, out2 }]
+}
+
+/// erf (Abramowitz & Stegun 7.1.26), for the exact GELU the head was trained with (model.rs `erf`).
+pub fn erf(x: f32) -> f32 {
+    let t = 1.0f32 / (1.0f32 + 0.327_591_1f32 * std.f32.abs(x))
+    let p = ((((1.061_405_4f32 * t - 1.453_152_1f32) * t) + 1.421_413_7f32) * t - 0.284_496_74f32) * t + 0.254_829_6f32
+    let y = 1.0f32 - p * t * dam.num.exp(-x * x)
+    if x < 0.0f32 { -y } else { y }
+}
+
+/// GELU in place (model.rs `gelu`).
+pub fn gelu(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = 0.5f32 * v * (1.0f32 + erf(v * 0.707_106_77f32))
+    }
+}
+
+/// P(the speaker has finished) (model.rs `Head::prob`): `enc` K x encoder dim, right-aligned (its first K - valid
+/// rows unused), `dec` the decoder output before the joiner.
+pub fn Head.prob(hd: Head, enc: [f32], valid: u64, dec: [f32]) -> f32 needs { dam.q8.Kern, std.tasks.Tasks } {
+    let v = std.num.clamp(valid, 1, K)
+    let d = enc.len() / K
+    let h = hd.e.run(enc[(K - v) * d..K * d], v)
+    gelu(mut h)
+    let hn = h.len() / v
+    for i in 0..v {
+        let p0 = (K - v + i) * hn
+        for j in 0..hn {
+            h[i * hn + j] = h[i * hn + j] + hd.pos[p0 + j]
+        }
+    }
+    let sc = hd.att.run(h, v)
+    let m = std.f32.MIN
+    for s in sc {
+        m = if s > m { s } else { m }
+    }
+    let wts: Vec<f32> = []
+    let z = 0.0f32
+    for s in sc {
+        let w = dam.num.exp(s - m)
+        wts.push(w)
+    }
+    for w in wts {
+        z = z + w
+    }
+    let x: Vec<f32> = Vec.filled(2 * hn, 0.0f32)
+    for i in 0..v {
+        for j in 0..hn {
+            x[j] = x[j] + wts[i] / z * h[i * hn + j]
+        }
+    }
+    for j in 0..hn {
+        x[hn + j] = h[(v - 1) * hn + j]
+    }
+    let dd = hd.d.run(dec, 1)
+    gelu(mut dd)
+    for t in dd {
+        x.push(t)
+    }
+    let y = hd.out0.run(x, 1)
+    gelu(mut y)
+    dam.num.sigmoid(hd.out2.run(y, 1)[0])
+}
+
+test "erf and gelu" {
+    assert std.f32.abs(erf(0.0f32)) < 0.000_001f32
+    assert std.f32.abs(erf(1.0f32) - 0.842_700_8f32) < 0.000_01f32
+    assert std.f32.abs(erf(-0.5f32) + 0.520_499_9f32) < 0.000_01f32
+    let g: Vec<f32> = [1.0f32, -1.0f32, 0.0f32]
+    gelu(mut g)
+    assert std.f32.abs(g[0] - 0.841_344_7f32) < 0.000_01f32
+    assert std.f32.abs(g[1] + 0.158_655_3f32) < 0.000_01f32
+    assert g[2] == 0.0f32
+}

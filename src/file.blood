@@ -29,6 +29,12 @@ pub struct Plan {
     end: bool
     full: bool
     last: bool
+    /// with the end-of-turn head: where the audio the piece was decoded from stops (s; < 0: the piece's own end),
+    /// frames of quiet at its end, and for a piece that ends the audio inside a sentence whether the speaker had
+    /// finished (1), not (0), or no head (-1)
+    heard: f64
+    quiet: u64
+    fin: i64
 }
 
 /// The next piece from frame `open0` with `ctx` frames of left context; none when no speech is left.
@@ -52,7 +58,7 @@ pub fn plan(vf: [bool], open0: u64, ctx: u64) -> Option<Plan> {
     let full = !end && b >= cap_end && b < n
     let last = !end && b >= n
     let a = if open0 > ctx { open0 - ctx } else { 0 }
-    .Some(Plan { open0, ctx, a, b, end, full, last })
+    .Some(Plan { open0, ctx, a, b, end, full, last, heard: -1.0, quiet, fin: -1 })
 }
 
 /// The frames [a, b) a full pass hears (session.rs `compress`): silence before the first speech cut to 1 s, pauses
@@ -92,6 +98,19 @@ pub fn kept_v(v: [bool], n: u64, a: u64) -> Vec<u64> {
         i = j
     }
     keep
+}
+
+/// The audio of the kept frames, without the tail of silence (what the end-of-turn head hears).
+pub fn audio_bare(audio: [f32], f0: u64, map: [u64]) -> Vec<f32> {
+    let x: Vec<f32> = Vec.filled(map.len() * FR, 0.0f32)
+    for q in 0..map.len() {
+        let s = (map[q] - f0) * FR
+        let o = q * FR
+        for i in 0..FR {
+            x[o + i] = audio[s + i]
+        }
+    }
+    x
 }
 
 /// The audio of the kept frames, then the tail of silence.
@@ -139,10 +158,16 @@ pub struct State {
     ended: bool
     /// end of the last word given out (s)
     last_end: f64
+    /// with the end-of-turn head, a recording handed in a piece at a time (as TinyASR's page worker does it): the
+    /// samples heard so far, whether the end has been heard, and the frame up to which the head has been asked
+    /// about the open piece (file.rs `eou_tried_to`)
+    avail: u64
+    eof: bool
+    tried: u64
 }
 
 pub fn State.new() -> State {
-    State { open0: 0, ctx: 0, ended: true, last_end: 0.0 }
+    State { open0: 0, ctx: 0, ended: true, last_end: 0.0, avail: 0, eof: true, tried: 0 }
 }
 
 /// Frame halfway between word j and j + 1 (file.rs `cut`).
@@ -157,6 +182,10 @@ priv fn cut_piece(p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.
     let o0 = (p.open0 * FR).to_f64() / SR.to_f64() - 0.02
     let ws = dam.text.timed_words(pieces, toks, 0.0)
     ws.retain { w => w.t >= o0 }
+    if p.heard >= 0.0 && !ws.is_empty() {
+        let l = ws.len() - 1
+        dam.text.heard_until(mut ws[l], p.heard)
+    }
     let keep = ws.len()
     let next = p.b
     let ctx: u64 = 0
@@ -166,6 +195,10 @@ priv fn cut_piece(p: Plan, toks: [dam.decoder.Token], pieces: Vec<str>, li: dam.
         if p.end && !ws.is_empty() {
             let l = ws.len() - 1
             ws[l].w = dam.text.close(ws[l].w, li)
+        } else if p.last && p.fin >= 0 && !ws.is_empty() && dam.text.open_end(ws[ws.len() - 1].w, li) {
+            // the end-of-turn head: a full stop if the speaker had finished, "..." if not
+            let l = ws.len() - 1
+            ws[l].w = dam.text.close_turn(ws[l].w, p.fin == 1, li)
         }
     } else {
         let j = ws.len() - 1
@@ -237,6 +270,17 @@ test "compressed frames" {
     assert k.len() == 25 + 2 + 40 + 1
     assert k[0] == 5
     assert k[27] == 32 && k[46] == 51 && k[47] == 62
-    let p = plan(vf, 0, 0) ?? Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+    let p = plan(vf, 0, 0) ?? Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false, heard: -1.0, quiet: 0, fin: -1 }
     assert p.b == 83 && p.last && !p.end
+}
+
+test "the audio a head hears: the kept frames, no tail" {
+    let audio: Vec<f32> = []
+    for i in 0..4 * FR {
+        audio.push(i.to_f32())
+    }
+    let x = audio_bare(audio, 0, [1u64, 3])
+    assert x.len() == 2 * FR
+    assert x[0] == FR.to_f32() && x[FR] == (3 * FR).to_f32()
+    assert audio_of(audio, [1u64, 3]).len() == 2 * FR + TAIL
 }

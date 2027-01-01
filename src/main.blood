@@ -706,7 +706,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     }
     let t1 = std.perf.now_ns()
     let tm = dam.asr.Times.new()
-    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none(), start: std.num.parse_u64(std.sys.Env.var("TINYDAM_START") ?? "0") ?? 0, trace: std.sys.Env.var("TINYDAM_TRACE").is_some(), chains: std.num.parse_u64(std.sys.Env.var("TINYDAM_CHAINS") ?? "0") ?? 0, cpu_lanes, cpu_share: std.num.parse_u64(std.sys.Env.var("TINYDAM_CPU_SHARE") ?? "15") ?? 15 }
+    let opts = dam.asr.GpuOpts { batch, mma: std.sys.Env.var("TINYDAM_NOMMA").is_none(), direct: std.sys.Env.var("TINYDAM_TILED").is_none(), start: std.num.parse_u64(std.sys.Env.var("TINYDAM_START") ?? "0") ?? 0, trace: std.sys.Env.var("TINYDAM_TRACE").is_some(), chains: std.num.parse_u64(std.sys.Env.var("TINYDAM_CHAINS") ?? "0") ?? 0, cpu_lanes, cpu_share: std.num.parse_u64(std.sys.Env.var("TINYDAM_CPU_SHARE") ?? "15") ?? 15, feed: std.num.parse_u64(std.sys.Env.var("TINYDAM_FEED") ?? "0") ?? 0 }
     if fixed {
         if format != "text" {
             std.sys.Stdio.eprintln("tinydam: word times need the VAD cuts (drop --fixed)")

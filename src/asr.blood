@@ -29,6 +29,8 @@ pub struct Model {
     left: u64
     /// the GPU's kernels, looked up once (with the GPU encoder)
     ks: Vec<dam.gencoder.Ks>
+    /// the end-of-turn head (none in most models), on the path of `decoder`
+    head: Vec<dam.head.Head>
 }
 
 pub struct BadLang {
@@ -104,11 +106,12 @@ pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool, q8: bool) -> Model n
     if q && gpu {
         cdec.push(dam.decoder.load(z, true)?)
     }
+    let head = dam.head.load(z, q && !gpu, decoder.enc_dim(), decoder.dim())?
     let langs = dam.text.langs(z)?
     let (vad_on, vad_off) = vad_thresholds(z)?
     let left = z.setting("left_context", 0, 1024)?
     let chunk = z.setting("chunk", 1, 512)?
-    Model { cpu: ce, gpu: ge, decoder, cdec, q8: q, pieces: z.pieces.clone(), langs, vad_on, vad_off, beam: 1, chunk, left, ks }
+    Model { cpu: ce, gpu: ge, decoder, cdec, q8: q, pieces: z.pieces.clone(), langs, vad_on, vad_off, beam: 1, chunk, left, ks, head }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -269,6 +272,10 @@ pub struct GpuOpts {
     /// recording at the end; 0: the GPU alone
     cpu_lanes: u64
     cpu_share: u64
+    /// file mode with the end-of-turn head, for checks against TinyASR's page worker: the recording handed in `feed`
+    /// samples at a time, the pieces taken after each (TINYDAM_FEED; 0: heard whole, as TinyASR's Transcription fed
+    /// all at once)
+    feed: u64
 }
 
 /// The text of a recording with the encoder on the GPU, `batch` pieces per pass. Pieces of equal length go to the
@@ -524,7 +531,7 @@ priv fn Model.gpu_pipe(m: Model, a: u64, b: u64, first: u64, vf: [bool], x: [f32
             // the GPU side
             let lanes = std.num.min(CHAINS, nch)
             let zb = dam.gpu.Buf { h: 0, n: 0 }
-            let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+            let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false, heard: -1.0, quiet: 0, fin: -1 }
             let runs: Vec<dam.gencoder.Run> = []
             let lc: Vec<Chain> = []
             for _ in 0..lanes {
@@ -707,7 +714,7 @@ priv fn Model.gpu_chains(m: Model, a: u64, b: u64, first: u64, vf: [bool], x: [f
     let chains: Vec<Chain> = []
     let runs: Vec<dam.gencoder.Run> = []
     let zb = dam.gpu.Buf { h: 0, n: 0 }
-    let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false }
+    let p0 = dam.file.Plan { open0: 0, ctx: 0, a: 0, b: 0, end: false, full: false, last: false, heard: -1.0, quiet: 0, fin: -1 }
     for g in starts {
         chains.push(Chain { open0: g, ctx: 0, live: g < vf.len(), busy: false, plan: p0, map: [], ep: zb, enc: zb, fb: zb, te: 0, epv: [] })
         let r = dam.gencoder.Run.new(m.ks[0])
@@ -979,6 +986,21 @@ pub fn Model.transcribe_flags(m: Model, audio: [f32], lang: u64, vf: [bool], gpu
         x[i] = audio[i]
     }
     let li = m.langs[lang]
+    if m.has_head() {
+        // the end-of-turn head cuts the pieces: one after another (each cut depends on the head over the turn)
+        let st = dam.file.State.new()
+        st.open0 = opts.start
+        let out: Vec<dam.file.Word> = []
+        let r = m.run()
+        st.eof = opts.feed == 0
+        while m.next_piece(mut r, x, vf, mut st, lang, gpu, opts.feed, audio.len(), mut tm) is .Some((_, ws)) {
+            for w in move ws {
+                out.push(w)
+            }
+        }
+        r.close()
+        return out
+    }
     let memo: Map<u64, Vec<dam.decoder.Token>> = Map.new()
     let seen = std.sync.Mutex.new(Set.new())
     if !gpu {
@@ -1163,4 +1185,262 @@ pub fn Model.bench_lanes(m: Model, audio: [f32], lang: u64, k: u64) -> (u64, u64
         runs[q].close()
     }
     ((s1 - s0) / 1_000_000, (s2 - s1) / 1_000_000)
+}
+
+// ------------------------------------------------------------------------------------------- end-of-turn head
+
+/// An encoder output (te x encoder dim) and, when the GPU made it, the joiner's projection of it (else empty).
+pub struct Enc {
+    enc: Vec<f32>
+    ep: Vec<f32>
+    te: u64
+}
+
+/// Whether the model has the end-of-turn head.
+pub fn Model.has_head(m: Model) -> bool {
+    !m.head.is_empty()
+}
+
+/// The full-context encoder output of `x` (model.rs `encode_audio`): on the GPU with `r`, else on the CPU; no frames
+/// for under 16 feature frames.
+pub fn Model.encode_x(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, gpu: bool, mut tm: Times) -> Enc needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let t = dam.fbank.num_frames(x.len())
+    if t < 16 {
+        return Enc { enc: [], ep: [], te: 0 }
+    }
+    if gpu && !m.gpu.is_empty() {
+        let e = m.gpu[0]
+        let s0 = std.perf.now_ns()
+        let feats = features_par(x, t)
+        let fb = r.take(t * dam.fbank.BINS)
+        fb.put(0, feats)
+        let s1 = std.perf.now_ns()
+        let (ep, enc, te) = e.encode(mut r, fb, 1, t, lang)
+        dam.gpu.Metal.commit()
+        tm.gpu = tm.gpu + dam.gpu.Metal.wait()
+        let s2 = std.perf.now_ns()
+        let epv = ep.get(0, te * e.joiner_dim())
+        let encv = enc.get(0, te * m.decoder.enc_dim())
+        r.done(ep)
+        r.done(enc)
+        r.done(fb)
+        r.trim_pe()
+        tm.fbank += s1 - s0
+        tm.encode_wait += s2 - s1
+        tm.readback += std.perf.now_ns() - s2
+        tm.batches += 1
+        return Enc { enc: encv, ep: epv, te }
+    }
+    if m.cpu.is_empty() {
+        return Enc { enc: [], ep: [], te: 0 }
+    }
+    let (feats, _) = features(x)
+    let (out, te) = m.cpu[0].encode(feats, t, lang)
+    Enc { enc: out, ep: [], te }
+}
+
+/// Greedy tokens of an encoder output (model.rs `greedy`, as `head_on` runs it).
+priv fn Model.greedy_enc(m: Model, e: Enc, lang: u64) -> Vec<dam.decoder.Token> needs { dam.q8.Kern, std.tasks.Tasks } {
+    if !e.ep.is_empty() {
+        return m.decoder.greedy_ep(e.ep, e.te, lang)
+    }
+    if m.cdec.get_view(0) is .Some(d) {
+        return d.greedy(e.enc, e.te, lang)
+    }
+    m.decoder.greedy(e.enc, e.te, lang)
+}
+
+/// The decoding of an encoder output with the model's beam (model.rs `search`).
+pub fn Model.search_enc(m: Model, e: Enc, lang: u64) -> Vec<dam.decoder.Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
+    if e.te == 0 {
+        return []
+    }
+    if !e.ep.is_empty() {
+        return m.decode_ep(e.ep, e.te, lang)
+    }
+    if m.cdec.get_view(0) is .Some(d) {
+        return d.search(e.enc, e.te, lang, m.beam)
+    }
+    m.decoder.search(e.enc, e.te, lang, m.beam)
+}
+
+/// P(the speaker has finished) from an encoder output (model.rs `head_on`): the head on its last K frames and the
+/// decoder output after its greedy text (<eou>, id 12, skipped); -1 without the head or frames.
+pub fn Model.head_p(m: Model, e: Enc, lang: u64) -> f32 needs { dam.q8.Kern, std.tasks.Tasks } {
+    let .Some(hd) = m.head.get_view(0) else {
+        return -1.0f32
+    }
+    let d = m.decoder.enc_dim()
+    if e.te == 0 || d == 0 || e.enc.len() < e.te * d {
+        return -1.0f32
+    }
+    let toks = m.greedy_enc(e, lang)
+    let ids: Vec<u64> = []
+    for t in toks {
+        if t.id != 12 {
+            ids.push(t.id)
+        }
+    }
+    let y = if m.cdec.get_view(0) is .Some(dc) { dc.head_input(ids) } else { m.decoder.head_input(ids) }
+    let k = dam.head.K
+    let n = std.num.min(e.te, k)
+    let last: Vec<f32> = Vec.filled(k * d, 0.0f32)
+    for i in 0..n * d {
+        last[(k - n) * d + i] = e.enc[(e.te - n) * d + i]
+    }
+    hd.prob(last, n, y)
+}
+
+/// The end-of-turn head on a stretch of audio (model.rs `eou`: a full pass, then `head_on`): -1 when not known.
+pub fn Model.eou(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64, gpu: bool, mut tm: Times) -> f32 needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let e = m.encode_x(mut r, x, lang, gpu, mut tm)
+    m.head_p(e, lang)
+}
+
+/// What `plan_head` found: no speech is left (0), more audio must be heard first (1), or a piece (2).
+priv struct HeadPlan {
+    kind: u64
+    plan: dam.file.Plan
+    pre: Vec<Enc>
+    pmap: Vec<u64>
+}
+
+/// The next piece from the cutting state `st` for a model with the end-of-turn head, with the first `n` frames heard
+/// and `eof` when they are all (file.rs `next_here`): as dam.file.plan, and 0.24 s into each pause the head is asked
+/// whether the speaker has finished (over the turn so far as a full pass hears it, or with left context the last
+/// 30 s as they are); a yes ends the piece 0.24 s later. Before the end is heard a piece waits for its end and 1 s
+/// after it, and silence with no left context is dropped (`open0` moves to `n`). With the plan, when the head ended
+/// the piece without left context: the encoder output the head read and its frame map (the piece is decoded from it).
+priv fn Model.plan_head(m: Model, mut r: dam.gencoder.Run, x: [f32], vf: [bool], mut st: dam.file.State, n: u64, eof: bool, lang: u64, gpu: bool, mut tm: Times) -> HeadPlan needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let fr = dam.file.FR
+    let open0 = st.open0
+    let ctx = st.ctx
+    let p0 = dam.file.Plan { open0, ctx, a: 0, b: 0, end: false, full: false, last: false, heard: -1.0, quiet: 0, fin: -1 }
+    let first = open0
+    while first < n && !vf[first] {
+        first += 1
+    }
+    if first >= n {
+        if !eof && ctx == 0 {
+            // pure silence behind: dropped
+            st.open0 = std.num.max(n, open0)
+            st.tried = 0
+        }
+        return HeadPlan { kind: if eof { 0 } else { 1 }, plan: p0, pre: [], pmap: [] }
+    }
+    let cap_end = first + 500
+    let b = first
+    let quiet: u64 = 0
+    let eou = false
+    let pre: Vec<Enc> = []
+    let pmap: Vec<u64> = []
+    let heard = -1.0
+    while b < n && b < cap_end && quiet < 75 {
+        quiet = if vf[b] { 0 } else { quiet + 1 }
+        b += 1
+        if quiet == 6 {
+            if !eof && b + 6 + 25 > n {
+                // 0.24 s to confirm the pause and 1 s for the words' times are not heard yet
+                return HeadPlan { kind: 1, plan: p0, pre: [], pmap: [] }
+            }
+            let still = b > st.tried
+            for j in b..std.num.min(b + 6, n) {
+                if vf[j] {
+                    still = false
+                }
+            }
+            if still {
+                st.tried = b
+                let p = -1.0f32
+                if ctx == 0 {
+                    // the turn as a full pass hears it (long silences cut), up to this point of the pause
+                    let map = dam.file.kept(vf, open0, b)
+                    let e = m.encode_x(mut r, dam.file.audio_bare(x, 0, map), lang, gpu, mut tm)
+                    p = m.head_p(e, lang)
+                    if p > 0.5f32 {
+                        pre.push(move e)
+                        pmap = map
+                        heard = (b * fr).to_f64() / dam.file.SR.to_f64()
+                    }
+                } else {
+                    let from = std.num.max(open0, if b > 750 { b - 750 } else { 0 })
+                    p = m.eou(mut r, x[from * fr..b * fr], lang, gpu, mut tm)
+                }
+                if p > 0.5f32 {
+                    b = std.num.min(b + 6, n)
+                    eou = true
+                    break
+                }
+            }
+        }
+    }
+    let end = eou || quiet >= 75
+    if !eof && ((!end && b < cap_end) || b + 25 > n) {
+        return HeadPlan { kind: 1, plan: p0, pre: [], pmap: [] }
+    }
+    let full = !end && b >= cap_end && (b < n || !eof)
+    let last = !end && eof && b >= n
+    let a = if open0 > ctx { open0 - ctx } else { 0 }
+    let fin: i64 = -1
+    if last {
+        // the audio ends inside the sentence: the head on the turn with at least 0.24 s of silence after it
+        let from = std.num.max(open0, if b > 750 { b - 750 } else { 0 })
+        let turn: Vec<f32> = x[from * fr..b * fr].to_vec()
+        for _ in 0..(6 - std.num.min(quiet, 6)) * fr {
+            turn.push(0.0f32)
+        }
+        let p = m.eou(mut r, turn, lang, gpu, mut tm)
+        fin = if p < 0.0f32 { -1 } else if p > 0.5f32 { 1 } else { 0 }
+    }
+    HeadPlan { kind: 2, plan: dam.file.Plan { open0, ctx, a, b, end, full, last, heard, quiet, fin }, pre, pmap }
+}
+
+/// The next piece of a recording (`x` whole 40 ms frames, `vf` their speech flags) from the cutting state `st`:
+/// where its audio ends (frame) and its words, the state moved on; none at the end. With the end-of-turn head,
+/// `plan_head` cuts, the recording heard whole, or with `feed` > 0 handed in `feed` samples at a time (of `total`)
+/// with the pieces taken after each, as TinyASR's page worker does (the head's cuts depend on what has been heard);
+/// without the head, dam.file.plan.
+pub fn Model.next_piece(m: Model, mut r: dam.gencoder.Run, x: [f32], vf: [bool], mut st: dam.file.State, lang: u64, gpu: bool, feed: u64, total: u64, mut tm: Times) -> Option<(u64, Vec<dam.file.Word>)> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let li = m.langs[lang]
+    if m.has_head() {
+        if feed == 0 {
+            st.eof = true
+        }
+        while true {
+            let n = if st.eof { vf.len() } else { std.num.min(st.avail / dam.file.FR, vf.len()) }
+            let hp = m.plan_head(mut r, x, vf, mut st, n, st.eof, lang, gpu, mut tm)
+            if hp.kind == 0 {
+                return .None
+            }
+            if hp.kind == 1 {
+                if st.avail < total {
+                    st.avail = std.num.min(st.avail + feed, total)
+                } else {
+                    st.eof = true
+                }
+                continue
+            }
+            let p = hp.plan
+            let toks: Vec<dam.decoder.Token> = []
+            if hp.pre.get_view(0) is .Some(e) {
+                toks = dam.file.remap(m.search_enc(e, lang), hp.pmap)
+            } else {
+                let map = dam.file.kept(vf, p.a, p.b)
+                let e = m.encode_x(mut r, dam.file.audio_of(x, map), lang, gpu, mut tm)
+                toks = dam.file.remap(m.search_enc(e, lang), map)
+            }
+            tm.pieces += 1
+            st.tried = 0
+            return .Some((p.b, dam.file.finish(mut st, p, toks, m.pieces, li, vf)))
+        }
+        return .None
+    }
+    let .Some(p) = dam.file.plan(vf, st.open0, st.ctx) else {
+        return .None
+    }
+    let map = dam.file.kept(vf, p.a, p.b)
+    let xa = dam.file.audio_of(x, map)
+    let tk = if gpu { m.gpu_tokens(mut r, xa, lang, mut tm) } else { m.piece_tokens(xa, lang) }
+    tm.pieces += 1
+    .Some((p.b, dam.file.finish(mut st, p, dam.file.remap(tk, map), m.pieces, li, vf)))
 }

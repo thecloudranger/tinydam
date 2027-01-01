@@ -1,8 +1,9 @@
-/// Live recognition (port of session.rs `Session`, for models without the end-of-turn head): one streaming pass over
-/// all the audio gives the live text; the open region (after the last frozen sentence) is decoded again with full
-/// context at every short pause and every 0.32 s of new audio, with left context before it. Speech and silence:
-/// Silero VAD. A sentence ends after 1.6 s of silence, or when the full pass writes . ? ! and the next sentence has
-/// already started; `finish` freezes everything.
+/// Live recognition (port of session.rs `Session`): one streaming pass over all the audio gives the live text; the
+/// open region (after the last frozen sentence) is decoded again with full context at every short pause and every
+/// 0.32 s of new audio, with left context before it. Speech and silence: Silero VAD. A sentence ends after 1.6 s of
+/// silence (3 s with the end-of-turn head), when the end-of-turn head says the speaker has finished (asked at 0.24 s
+/// of silence and, after a "no", again at 0.48 s), or when the full pass writes . ? ! and the next sentence has
+/// already started; `finish` freezes everything (the head closing the last sentence).
 namespace dam.live
 
 const SR: i64 = 16000
@@ -22,8 +23,12 @@ const HEARD: u64 = 10
 const SURE: f64 = 1.5
 /// Decoded length that forces a cut at the longest pause (20 s).
 const CAP: i64 = 320000
-/// Frames of silence that end a sentence without the end-of-turn head (1.6 s).
+/// Frames of silence that end a sentence without the end-of-turn head (1.6 s), and with it (3 s).
 const END_QUIET: i64 = 40
+const END_QUIET_HEAD: i64 = 75
+/// Silence the end-of-turn head is asked after (0.24 s), and the turn it hears (at most 30 s).
+const PAD: i64 = 6
+const EOU_WIN: i64 = 480000
 
 /// What changed: frozen words (`commit`), or the open words and the stream's live tail after them. `at`: the audio
 /// heard when it happened (s).
@@ -86,6 +91,9 @@ pub struct Session {
     stream_ns: u64
     fulls: u64
     tm: dam.asr.Times
+    /// the end-of-turn head said "finished" at 0.24 s of this pause; said "goes on" ("..." shown on the last word)
+    eou: bool
+    unfinished: bool
 }
 
 pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
@@ -138,6 +146,8 @@ pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) ->
         stream_ns: 0,
         fulls: 0,
         tm: dam.asr.Times.new(),
+        eou: false,
+        unfinished: false,
     }
 }
 
@@ -214,11 +224,41 @@ pub fn Session.finish(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) -> Vec<E
         let _ = m.stream_finish(mut s.stream)
     }
     s.redecode(m, true)
-    // close_last: without the end-of-turn head the text stays
+    s.close_last(m)
     s.commit(m, true)
     s.stoks.clear()
     s.display(m)
     s.take_events()
+}
+
+/// Audio from sample `a` to `b` (of the whole stream) of what is kept.
+priv fn Session.audio(s: Session, a: i64, b: i64) -> Vec<f32> {
+    s.aud.slice((a - s.aud0).to_u64(), (b - s.aud0).to_u64())
+}
+
+/// The end-of-turn head on the turn so far (at most 30 s), with `pad` frames of silence after it: -1 when not known.
+priv fn Session.eou_p(mut s: Session, m: dam.asr.Model, pad: i64) -> f32 needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let from = imax(imax(s.aud0, s.turn0), s.pos - EOU_WIN)
+    let x = s.audio(from, s.pos)
+    for _ in 0..(pad * FR).to_u64() {
+        x.push(0.0f32)
+    }
+    m.eou(mut s.run[0], x, s.lang, s.gpu, mut s.tm)
+}
+
+/// End of audio with the last sentence open (session.rs `close_last`): if it ends with no mark or a plain full stop,
+/// the end-of-turn head (on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
+/// finished, "..." if not. Without the head the text stays.
+priv fn Session.close_last(mut s: Session, m: dam.asr.Model) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if !m.has_head() || s.open.is_empty() || !dam.text.open_end(s.open[s.open.len() - 1].w, s.li) {
+        return
+    }
+    let p = s.eou_p(m, PAD - imin(s.quiet, PAD))
+    if p < 0.0f32 {
+        return
+    }
+    let l = s.open.len() - 1
+    s.open[l].w = dam.text.close_turn(s.open[l].w, p > 0.5f32, s.li)
 }
 
 /// Words out with the given texts, timed by `spans` from `from` (s).
@@ -348,6 +388,21 @@ priv fn Session.display(mut s: Session, m: dam.asr.Model) {
             if dam.text.has_alnum(tail[q].text) {
                 tail[q].text = dam.text.cap(tail[q].text)
                 break
+            }
+        }
+    }
+    // a pause the end-of-turn head says the speaker goes on after: "..." on the last word shown (no mark or a plain
+    // full stop) until speech comes back; shown only, never committed
+    if s.unfinished {
+        if !tail.is_empty() {
+            let l = tail.len() - 1
+            if dam.text.open_end(tail[l].text, s.li) {
+                tail[l].text = dam.text.close_turn(tail[l].text, false, s.li)
+            }
+        } else if !open.is_empty() {
+            let l = open.len() - 1
+            if dam.text.open_end(open[l].text, s.li) {
+                open[l].text = dam.text.close_turn(open[l].text, false, s.li)
             }
         }
     }
@@ -556,6 +611,7 @@ priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.q8.Ke
         }
     }
     s.spoke = false
+    s.unfinished = false
     s.turn0 = s.pos
     if s.open.is_empty() {
         // nothing said (a noise the VAD took for speech): done with this audio
@@ -611,10 +667,36 @@ priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32
     let voiced = s.v_on
     if voiced {
         s.spoke = true
+        s.eou = false
+        s.unfinished = false
     } else if s.spoke {
         let q = s.quiet + 1
         s.quiet = q
-        if q == END_QUIET {
+        let head = m.has_head()
+        if head && q == PAD {
+            let p = s.eou_p(m, 0)
+            if p >= 0.0f32 {
+                if p > 0.5f32 {
+                    s.eou = true
+                } else {
+                    s.unfinished = true
+                }
+            }
+        } else if head && q == 2 * PAD {
+            // a "not done" at 0.24 s is asked again on the longer silence
+            let end = s.eou
+            if !end {
+                let p = s.eou_p(m, 0)
+                if p >= 0.0f32 {
+                    end = p > 0.5f32
+                    s.unfinished = !end
+                }
+            }
+            s.eou = false
+            if end {
+                s.end_sentence(m)
+            }
+        } else if q == (if head { END_QUIET_HEAD } else { END_QUIET }) {
             s.end_sentence(m)
         }
         s.quiet = q - 1

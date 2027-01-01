@@ -2,18 +2,29 @@
 /// `Model::decoder_y` / `decoder_out` / `advance` / `greedy_tdt`, `Decoding`). The prediction network is the
 /// stateless convolution over the last `context` tokens plus a gated LSTM over the whole history; the per-language
 /// vector `lang_dec` is added to its output; the joiner's output rows are the language's (shared block + English
-/// block + the language's own block).
+/// block + the language's own block). Models with `dec_conv2_k` > 1 (the English model) split the stateless part in
+/// two: the first convolution runs over `context - k2 + 1` tokens at each of `k2` offsets, a depthwise convolution
+/// of width `k2` mixes those, and a gated linear unit (value times SiLU of gate) adds a gated residual to the last
+/// offset (model.rs `DecConv2`, `decoder_conv2_pre`).
 namespace dam.decoder
 
 /// Most zero-duration tokens on one frame before it is forced on (model.rs `TDT_MAX_SYM`).
 const TDT_MAX_SYM: u64 = 5
+/// Most tokens on one frame in RNN-T greedy (model.rs `max_symbols`, its default).
+const MAX_SYMBOLS: u64 = 3
 
 pub struct Decoder {
     emb_q: Vec<f32>
     emb_s: Vec<f32>
     dec_dim: u64
     context: u64
+    /// taps of the first convolution: `context`, or `context - k2 + 1` with the second convolution
+    k1: u64
     conv: Vec<f32>
+    /// the second decoder convolution (none, or one)
+    c2: Vec<Conv2>
+    /// the gated LSTM (hybrid decoder); without it `hidden` is 0 and ih, hh, proj are empty
+    lstm: bool
     ih: dam.linear.Linear
     hh: dam.linear.Linear
     proj: dam.linear.Linear
@@ -24,7 +35,20 @@ pub struct Decoder {
     j_dec: dam.linear.Linear
     j_out: Vec<dam.linear.Linear>
     j_ids: Vec<Vec<u64>>
+    /// TDT: the duration head on the joiner hidden (`dur`); else RNN-T (`dur` empty)
+    tdt: bool
     dur: dam.linear.Linear
+}
+
+/// The second decoder convolution (model.rs `DecConv2`): depthwise weights (dec_dim x k2) and bias, the linear in
+/// (dec_dim -> dec_dim: value, then gate), the linear out (dec_dim / 2 -> dec_dim, no bias) and the residual's gate.
+pub struct Conv2 {
+    k2: u64
+    dw_w: Vec<f32>
+    dw_b: Vec<f32>
+    lin_in: dam.linear.Linear
+    lin_out: dam.linear.Linear
+    gate: f32
 }
 
 /// Decoder state: the token history, its projected output and the LSTM state.
@@ -51,9 +75,7 @@ pub fn load(z: dam.tzf.Tzf, q8: bool) -> Decoder needs { dam.q8.Kern } fails { d
     let bad = dam.tzf.BadModel { what: "model file: the decoder has an unexpected shape" }
     let n = z.setting("n_langs", 1, 256)?
     let context = z.setting("context", 1, 16)?
-    if z.cfg.contains("dec_conv2_k") || !z.has("decoder.lstm.weight_ih_l0") || !z.has("joiner.duration_linear.weight") {
-        fail dam.tzf.BadModel { what: "model file: tinydam reads LSTM + TDT models without a second decoder convolution" }
-    }
+    let k2 = if z.cfg.contains("dec_conv2_k") { z.setting("dec_conv2_k", 0, 16)? } else { 0 }
     let dd = z.dims("decoder.embedding.weight")?
     if dd.len() < 2 || !z.per_row("decoder.embedding.weight", dd[1]) {
         fail bad
@@ -61,18 +83,46 @@ pub fn load(z: dam.tzf.Tzf, q8: bool) -> Decoder needs { dam.q8.Kern } fails { d
     let vocab_rows = dd[0]
     let dec_dim = dd[1]
     let (emb_q, emb_s) = z.row_codes("decoder.embedding.weight")?
-    let conv = z.vec("decoder.conv.weight", dec_dim * 4 * context)?
-    let b2 = z.values("decoder.lstm.bias_hh_l0")?
-    let hidden = b2.len() / 4
-    let b1 = z.vec("decoder.lstm.bias_ih_l0", 4 * hidden)?
-    let bsum: Vec<f32> = []
-    for i in 0..4 * hidden {
-        bsum.push(b1[i] + b2[i])
+    let k1 = context
+    if k2 > 1 {
+        if context + 1 <= k2 || dec_dim % 2 != 0 {
+            fail bad
+        }
+        k1 = context + 1 - k2
     }
-    let ih = named(z, q8, "decoder.lstm.weight_ih_l0", 4 * hidden, dec_dim, bsum)?
-    let hh = named(z, q8, "decoder.lstm.weight_hh_l0", 4 * hidden, hidden, [])?
-    let proj = named(z, q8, "decoder.lstm_proj.weight", dec_dim, hidden, [])?
-    let gate = z.scalar("decoder.lstm_gate_m.g")?
+    let conv = z.vec("decoder.conv.weight", dec_dim * 4 * k1)?
+    let c2: Vec<Conv2> = []
+    if k2 > 1 {
+        let dw_w = z.vec("decoder.conv2_dw.weight", dec_dim * k2)?
+        let dw_b = z.vec("decoder.conv2_dw.bias", dec_dim)?
+        let lin_in = dam.encoder.load_linear(z, q8, "decoder.conv2_in", true)?
+        let lin_out = dam.encoder.load_linear(z, q8, "decoder.conv2_out", false)?
+        let gate = z.scalar("decoder.conv2_gate.g")?
+        if lin_in.n != dec_dim || lin_in.k != dec_dim || lin_out.n != dec_dim || lin_out.k != dec_dim / 2 || !gate.is_finite() {
+            fail bad
+        }
+        c2.push(Conv2 { k2, dw_w, dw_b, lin_in, lin_out, gate })
+    }
+    let lstm = z.has("decoder.lstm.weight_ih_l0")
+    let hidden: u64 = 0
+    let none: Vec<f32> = []
+    let ih = dam.linear.Linear.from_rows(none, 0, 0, [])
+    let hh = dam.linear.Linear.from_rows(none, 0, 0, [])
+    let proj = dam.linear.Linear.from_rows(none, 0, 0, [])
+    let gate = 0.0f32
+    if lstm {
+        let b2 = z.values("decoder.lstm.bias_hh_l0")?
+        hidden = b2.len() / 4
+        let b1 = z.vec("decoder.lstm.bias_ih_l0", 4 * hidden)?
+        let bsum: Vec<f32> = []
+        for i in 0..4 * hidden {
+            bsum.push(b1[i] + b2[i])
+        }
+        ih = named(z, q8, "decoder.lstm.weight_ih_l0", 4 * hidden, dec_dim, bsum)?
+        hh = named(z, q8, "decoder.lstm.weight_hh_l0", 4 * hidden, hidden, [])?
+        proj = named(z, q8, "decoder.lstm_proj.weight", dec_dim, hidden, [])?
+        gate = z.scalar("decoder.lstm_gate_m.g")?
+    }
     let lang_dec: Vec<Vec<f32>> = []
     if z.has("lang_dec.weight") {
         let ld = z.values("lang_dec.weight")?
@@ -140,8 +190,9 @@ pub fn load(z: dam.tzf.Tzf, q8: bool) -> Decoder needs { dam.q8.Kern } fails { d
         j_ids.push(ids)
     }
     let j_dec = dam.encoder.load_linear(z, q8, "joiner.decoder_proj", true)?
-    let dur = dam.encoder.load_linear(z, q8, "joiner.duration_linear", true)?
-    Decoder { emb_q, emb_s, dec_dim, context, conv, ih, hh, proj, gate, hidden, lang_dec, j_enc, j_dec, j_out, j_ids, dur }
+    let tdt = z.has("joiner.duration_linear.weight")
+    let dur = if tdt { dam.encoder.load_linear(z, q8, "joiner.duration_linear", true)? } else { dam.linear.Linear.from_rows(none, 0, 0, []) }
+    Decoder { emb_q, emb_s, dec_dim, context, k1, conv, c2, lstm, ih, hh, proj, gate, hidden, lang_dec, j_enc, j_dec, j_out, j_ids, tdt, dur }
 }
 
 /// Weight `name` (n x k, no `.weight` suffix rule) as a Linear: integer on the integer path when its groups tile the
@@ -166,11 +217,8 @@ priv fn emb_row(dc: Decoder, id: u64) -> Vec<f32> {
     out
 }
 
-/// Grouped convolution (groups of 4 channels) over the last `context` embeddings, ReLU (model.rs `decoder_y`
-/// with kernels.rs `dec_conv_g4`: per output, one fused chain over taps, then the group's 4 inputs).
-priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> needs { dam.q8.Kern } {
-    // TinyASR's wasm build rounds each product, then the sum
-    let w = dam.q8.wasm()
+/// The embeddings of the last `context` tokens of `ctx` (context x dec_dim).
+priv fn ctx_rows(dc: Decoder, ctx: [u64]) -> Vec<f32> {
     let d = dc.dec_dim
     let c = dc.context
     let rows: Vec<f32> = Vec.filled(c * d, 0.0f32)
@@ -181,19 +229,110 @@ priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> needs { dam.q8.Kern } {
             rows[idx * d + j] = r[j]
         }
     }
+    rows
+}
+
+/// The first decoder convolution over rows[t..t + k1] (groups of 4 channels), ReLU (kernels.rs `dec_conv_g4`: per
+/// output, one fused chain over taps, then the group's 4 inputs).
+priv fn conv1(dc: Decoder, rows: [f32], t: u64) -> Vec<f32> needs { dam.q8.Kern } {
+    // TinyASR's wasm build rounds each product, then the sum
+    let w = dam.q8.wasm()
+    let d = dc.dec_dim
+    let c = dc.k1
     let y: Vec<f32> = Vec.filled(d, 0.0f32)
     for o in 0..d {
         let g = o / 4
         let a = 0.0f32
         for k in 0..c {
             for i in 0..4 {
-                a = if w { dc.conv[(o * 4 + i) * c + k] * rows[k * d + g * 4 + i] + a } else { std.f32.fma(dc.conv[(o * 4 + i) * c + k], rows[k * d + g * 4 + i], a) }
+                a = if w { dc.conv[(o * 4 + i) * c + k] * rows[(t + k) * d + g * 4 + i] + a } else { std.f32.fma(dc.conv[(o * 4 + i) * c + k], rows[(t + k) * d + g * 4 + i], a) }
             }
         }
         // ReLU: NEON max gives +0 for -0; wasm pmax keeps the -0
         y[o] = if w { (if a < 0.0f32 { 0.0f32 } else { a }) } else if a > 0.0f32 { a } else { 0.0f32 }
     }
     y
+}
+
+/// The second convolution's first stage for one context (model.rs `decoder_conv2_pre`): the first convolution at
+/// each of the `k2` offsets, then the depthwise convolution over them. Gives (depthwise output, last offset's output).
+priv fn conv2_pre(dc: Decoder, c2: Conv2, ctx: [u64]) -> (Vec<f32>, Vec<f32>) needs { dam.q8.Kern } {
+    let d = dc.dec_dim
+    let k2 = c2.k2
+    let rows = ctx_rows(dc, ctx)
+    let h1: Vec<Vec<f32>> = []
+    for t in 0..k2 {
+        h1.push(conv1(dc, rows, t))
+    }
+    let dw: Vec<f32> = Vec.filled(d, 0.0f32)
+    for o in 0..d {
+        let a = c2.dw_b[o]
+        for t in 0..k2 {
+            a = a + c2.dw_w[o * k2 + t] * h1[t][o]
+        }
+        dw[o] = a
+    }
+    (dw, h1[k2 - 1].clone())
+}
+
+/// Value times SiLU(gate) of `m` rows of (value | gate), dec_dim each: m x dec_dim / 2.
+priv fn glu_silu(vg: [f32], m: u64, d: u64) -> Vec<f32> {
+    let half = d / 2
+    let mid: Vec<f32> = Vec.filled(m * half, 0.0f32)
+    for b in 0..m {
+        for j in 0..half {
+            let g = vg[b * d + half + j]
+            mid[b * half + j] = vg[b * d + j] * (g * dam.num.sigmoid(g))
+        }
+    }
+    mid
+}
+
+/// The stateless part of the prediction network for the last `context` tokens of `ctx` (model.rs `decoder_y`): the
+/// grouped convolution, ReLU; with the second convolution, its gated residual on the last offset.
+priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    if dc.c2.get_view(0) is .Some(c2) {
+        let (dw, y) = conv2_pre(dc, c2, ctx)
+        let vg = c2.lin_in.run(dw, 1)
+        let res = c2.lin_out.run(glu_silu(vg, 1, dc.dec_dim), 1)
+        for o in 0..dc.dec_dim {
+            y[o] = y[o] + c2.gate * res[o]
+        }
+        return y
+    }
+    conv1(dc, ctx_rows(dc, ctx), 0)
+}
+
+/// `decoder_y` of several contexts at once (model.rs `advance_batch`): with the second convolution, its two linears
+/// run as one batch.
+priv fn decoder_ys(dc: Decoder, ctxs: [Vec<u64>]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    let n = ctxs.len()
+    let d = dc.dec_dim
+    let ys: Vec<f32> = Vec.with_capacity(n * d)
+    if dc.c2.get_view(0) is .Some(c2) {
+        let dws: Vec<f32> = Vec.with_capacity(n * d)
+        for ctx in ctxs {
+            let (dw, last) = conv2_pre(dc, c2, ctx)
+            for v in dw {
+                dws.push(v)
+            }
+            for v in last {
+                ys.push(v)
+            }
+        }
+        let vg = c2.lin_in.run(dws, n)
+        let res = c2.lin_out.run(glu_silu(vg, n, d), n)
+        for o in 0..n * d {
+            ys[o] = ys[o] + c2.gate * res[o]
+        }
+        return ys
+    }
+    for ctx in ctxs {
+        for v in conv1(dc, ctx_rows(dc, ctx), 0) {
+            ys.push(v)
+        }
+    }
+    ys
 }
 
 /// One step of torch.nn.LSTM (gates i, f, g, o) on input x (model.rs `Lstm::step`).
@@ -217,9 +356,11 @@ priv fn lstm_step(dc: Decoder, x: [f32], mut h: Vec<f32>, mut c: Vec<f32>) needs
 /// The joiner's decoder projection of the prediction network output (model.rs `decoder_out`).
 priv fn decoder_out(dc: Decoder, ctx: [u64], h: [f32], lang: u64) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let y = decoder_y(dc, ctx)
-    let p = dc.proj.run(h, 1)
-    for j in 0..dc.dec_dim {
-        y[j] = y[j] + dc.gate * p[j]
+    if dc.lstm {
+        let p = dc.proj.run(h, 1)
+        for j in 0..dc.dec_dim {
+            y[j] = y[j] + dc.gate * p[j]
+        }
     }
     if lang < dc.lang_dec.len() {
         let v = dc.lang_dec[lang]
@@ -230,12 +371,46 @@ priv fn decoder_out(dc: Decoder, ctx: [u64], h: [f32], lang: u64) -> Vec<f32> ne
     dc.j_dec.run(y, 1)
 }
 
+/// The decoder output the end-of-turn head reads after the text tokens `ids` (model.rs `head_on`): the stateless part
+/// over blanks and `ids`, with the LSTM (hybrid decoder) over blank and `ids`; no language vector.
+pub fn Decoder.head_input(dc: Decoder, ids: [u64]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
+    let ctx: Vec<u64> = Vec.filled(dc.context, 0)
+    for i in ids {
+        ctx.push(i)
+    }
+    let y = decoder_y(dc, ctx)
+    if dc.lstm {
+        let h: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
+        let c: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
+        lstm_step(dc, emb_row(dc, 0), mut h, mut c)
+        for i in ids {
+            lstm_step(dc, emb_row(dc, i), mut h, mut c)
+        }
+        let p = dc.proj.run(h, 1)
+        for j in 0..dc.dec_dim {
+            y[j] = y[j] + dc.gate * p[j]
+        }
+    }
+    y
+}
+
+pub fn Decoder.dim(dc: Decoder) -> u64 {
+    dc.dec_dim
+}
+
+/// The encoder output width the joiner reads.
+pub fn Decoder.enc_dim(dc: Decoder) -> u64 {
+    dc.j_enc.k
+}
+
 /// The start state: blank history; the LSTM has seen blank (model.rs `Decoding::new`).
 pub fn Decoder.start(dc: Decoder, lang: u64) -> State needs { dam.q8.Kern, std.tasks.Tasks } {
     let ctx: Vec<u64> = Vec.filled(dc.context, 0)
     let h: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
     let c: Vec<f32> = Vec.filled(dc.hidden, 0.0f32)
-    lstm_step(dc, emb_row(dc, 0), mut h, mut c)
+    if dc.lstm {
+        lstm_step(dc, emb_row(dc, 0), mut h, mut c)
+    }
     let out = decoder_out(dc, ctx, h, lang)
     State { ctx, out, h, c, lang, run: 0, skip: 0 }
 }
@@ -243,7 +418,9 @@ pub fn Decoder.start(dc: Decoder, lang: u64) -> State needs { dam.q8.Kern, std.t
 /// Emit `id`: extend the history, step the LSTM, recompute the output (model.rs `advance`).
 priv fn advance(dc: Decoder, mut st: State, id: u64) needs { dam.q8.Kern, std.tasks.Tasks } {
     st.ctx.push(id)
-    lstm_step(dc, emb_row(dc, id), mut st.h, mut st.c)
+    if dc.lstm {
+        lstm_step(dc, emb_row(dc, id), mut st.h, mut st.c)
+    }
     st.out = decoder_out(dc, st.ctx, st.h, st.lang)
 }
 
@@ -268,6 +445,9 @@ pub fn Decoder.greedy(dc: Decoder, enc: [f32], t: u64, lang: u64) -> Vec<Token> 
 /// TDT greedy from the joiner's encoder projection `ep` (t x joiner dim) of the encoder output.
 pub fn Decoder.greedy_ep(dc: Decoder, ep: [f32], t: u64, lang: u64) -> Vec<Token> needs { dam.q8.Kern, std.tasks.Tasks } {
     let st = dc.start(lang)
+    if !dc.tdt {
+        return dc.greedy_rnnt(mut st, ep, t, lang, 0)
+    }
     let jd = dc.j_enc.n
     let out = dc.j_out[lang]
     let ids = dc.j_ids[lang]
@@ -305,6 +485,9 @@ pub fn Decoder.greedy_ep(dc: Decoder, ep: [f32], t: u64, lang: u64) -> Vec<Token
 /// state goes on from chunk to chunk, frames numbered from `frame0`.
 pub fn Decoder.greedy_stream(dc: Decoder, mut st: State, enc: [f32], t: u64, lang: u64, frame0: u64) -> Vec<Token> needs { dam.q8.Kern, std.tasks.Tasks } {
     let ep = dc.j_enc.run(enc, t)
+    if !dc.tdt {
+        return dc.greedy_rnnt(mut st, ep, t, lang, frame0)
+    }
     let jd = dc.j_enc.n
     let out = dc.j_out[lang]
     let ids = dc.j_ids[lang]
@@ -339,9 +522,36 @@ pub fn Decoder.greedy_stream(dc: Decoder, mut st: State, enc: [f32], t: u64, lan
     toks
 }
 
+/// RNN-T greedy over `t` frames of the joiner's encoder projection `ep`, going on from `st` (model.rs `greedy`
+/// without the duration head): up to MAX_SYMBOLS tokens per frame, until blank; frames numbered from `frame0`.
+pub fn Decoder.greedy_rnnt(dc: Decoder, mut st: State, ep: [f32], t: u64, lang: u64, frame0: u64) -> Vec<Token> needs { dam.q8.Kern, std.tasks.Tasks } {
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let toks: Vec<Token> = []
+    let h: Vec<f32> = Vec.filled(jd, 0.0f32)
+    for i in 0..t {
+        for _ in 0..MAX_SYMBOLS {
+            for c in 0..jd {
+                h[c] = dam.num.tanh(ep[i * jd + c] + st.out[c])
+            }
+            let logit = out.run(h, 1)
+            let id = ids[argmax(logit, 0)]
+            if id == 0 {
+                break
+            }
+            toks.push(Token { id, frame: frame0 + i })
+            advance(dc, mut st, id)
+        }
+    }
+    toks
+}
+
 /// Sizes, for TINYDAM_TIMES: joiner dim, language rows, LSTM hidden, decoder dim, context.
 pub fn Decoder.sizes(dc: Decoder, lang: u64) -> str {
-    "joiner ${dc.j_enc.n}, output rows ${dc.j_out[lang].n}, lstm ${dc.hidden}, decoder ${dc.dec_dim}, context ${dc.context}"
+    let k2 = if dc.c2.get_view(0) is .Some(c2) { c2.k2 } else { 0 }
+    let kind = if dc.tdt { "TDT" } else { "RNN-T" }
+    "$kind, joiner ${dc.j_enc.n}, output rows ${dc.j_out[lang].n}, lstm ${dc.hidden}, decoder ${dc.dec_dim}, context ${dc.context}, second convolution $k2"
 }
 
 // ------------------------------------------------------------------------------------------------- beam search
@@ -469,81 +679,82 @@ priv fn advance_batch(dc: Decoder, mut hs: Vec<Hyp>, which: [u64], mut ihc: IhCa
     let d = dc.dec_dim
     let hn = dc.hidden
     let ids: Vec<u64> = []
-    let ys: Vec<f32> = Vec.with_capacity(n * d)
+    let ctxs: Vec<Vec<u64>> = []
     for w in which {
         let id = hs[w].toks[hs[w].toks.len() - 1].id
         ids.push(id)
         hs[w].st.ctx.push(id)
-        for v in decoder_y(dc, hs[w].st.ctx) {
-            ys.push(v)
-        }
+        ctxs.push(hs[w].st.ctx.slice(hs[w].st.ctx.len() - dc.context, hs[w].st.ctx.len()))
     }
-    let hp: Vec<f32> = Vec.with_capacity(n * hn)
-    for w in which {
-        for v in hs[w].st.h {
-            hp.push(v)
-        }
-    }
-    let new: Vec<u64> = []
-    for id in ids {
-        if ihc.find(id).is_none() && !new.contains(id) {
-            new.push(id)
-        }
-    }
-    let gi: Vec<f32> = []
-    if !new.is_empty() {
-        let x: Vec<f32> = Vec.with_capacity(new.len() * d)
-        for id in new {
-            for v in emb_row(dc, id) {
-                x.push(v)
+    let ys = decoder_ys(dc, ctxs)
+    if dc.lstm {
+        let hp: Vec<f32> = Vec.with_capacity(n * hn)
+        for w in which {
+            for v in hs[w].st.h {
+                hp.push(v)
             }
         }
-        gi = dc.ih.run(x, new.len())
-    }
-    let g: Vec<f32> = Vec.with_capacity(n * 4 * hn)
-    for id in ids {
-        let at = index_of(new, id)
-        if at is .Some(j) {
-            for v in gi[j * 4 * hn..(j + 1) * 4 * hn] {
-                g.push(v)
-            }
-        } else {
-            let .Some(ci) = ihc.find(id) else {
-                continue
-            }
-            for v in ihc.rows[ci] {
-                g.push(v)
+        let new: Vec<u64> = []
+        for id in ids {
+            if ihc.find(id).is_none() && !new.contains(id) {
+                new.push(id)
             }
         }
-    }
-    for j in 0..new.len() {
-        ihc.put(new[j], gi[j * 4 * hn..(j + 1) * 4 * hn])
-    }
-    let r = dc.hh.run(hp, n)
-    for j in 0..n * 4 * hn {
-        g[j] = g[j] + r[j]
-    }
-    for b in 0..n {
-        let w = which[b]
-        let o = b * 4 * hn
-        for j in 0..hn {
-            let ig = dam.num.sigmoid(g[o + j])
-            let fg = dam.num.sigmoid(g[o + hn + j])
-            let gg = dam.num.tanh(g[o + 2 * hn + j])
-            let og = dam.num.sigmoid(g[o + 3 * hn + j])
-            hs[w].st.c[j] = fg * hs[w].st.c[j] + ig * gg
-            hs[w].st.h[j] = og * dam.num.tanh(hs[w].st.c[j])
+        let gi: Vec<f32> = []
+        if !new.is_empty() {
+            let x: Vec<f32> = Vec.with_capacity(new.len() * d)
+            for id in new {
+                for v in emb_row(dc, id) {
+                    x.push(v)
+                }
+            }
+            gi = dc.ih.run(x, new.len())
         }
-    }
-    let hh: Vec<f32> = Vec.with_capacity(n * hn)
-    for w in which {
-        for v in hs[w].st.h {
-            hh.push(v)
+        let g: Vec<f32> = Vec.with_capacity(n * 4 * hn)
+        for id in ids {
+            let at = index_of(new, id)
+            if at is .Some(j) {
+                for v in gi[j * 4 * hn..(j + 1) * 4 * hn] {
+                    g.push(v)
+                }
+            } else {
+                let .Some(ci) = ihc.find(id) else {
+                    continue
+                }
+                for v in ihc.rows[ci] {
+                    g.push(v)
+                }
+            }
         }
-    }
-    let p = dc.proj.run(hh, n)
-    for j in 0..n * d {
-        ys[j] = ys[j] + dc.gate * p[j]
+        for j in 0..new.len() {
+            ihc.put(new[j], gi[j * 4 * hn..(j + 1) * 4 * hn])
+        }
+        let r = dc.hh.run(hp, n)
+        for j in 0..n * 4 * hn {
+            g[j] = g[j] + r[j]
+        }
+        for b in 0..n {
+            let w = which[b]
+            let o = b * 4 * hn
+            for j in 0..hn {
+                let ig = dam.num.sigmoid(g[o + j])
+                let fg = dam.num.sigmoid(g[o + hn + j])
+                let gg = dam.num.tanh(g[o + 2 * hn + j])
+                let og = dam.num.sigmoid(g[o + 3 * hn + j])
+                hs[w].st.c[j] = fg * hs[w].st.c[j] + ig * gg
+                hs[w].st.h[j] = og * dam.num.tanh(hs[w].st.c[j])
+            }
+        }
+        let hh: Vec<f32> = Vec.with_capacity(n * hn)
+        for w in which {
+            for v in hs[w].st.h {
+                hh.push(v)
+            }
+        }
+        let p = dc.proj.run(hh, n)
+        for j in 0..n * d {
+            ys[j] = ys[j] + dc.gate * p[j]
+        }
     }
     for b in 0..n {
         let lg = hs[which[b]].st.lang
@@ -568,6 +779,9 @@ priv fn advance_batch(dc: Decoder, mut hs: Vec<Hyp>, which: [u64], mut ihc: IhCa
 pub fn Decoder.beam_ep(dc: Decoder, ep: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
     if t == 0 {
         return []
+    }
+    if !dc.tdt {
+        return dc.beam_rnnt(ep, t, lang, beam)
     }
     let jd = dc.j_enc.n
     let out = dc.j_out[lang]
@@ -735,6 +949,104 @@ pub fn Decoder.beam_ep(dc: Decoder, ep: [f32], t: u64, lang: u64, beam: u64) -> 
     done[b].toks.clone()
 }
 
+/// RNN-T beam search of width `beam` (model.rs `beam_rnnt`, modified_beam_search, without context biasing): per
+/// frame every hypothesis is extended by its log-softmax over the language's tokens; the `beam` best (hypothesis,
+/// token) pairs survive, blank keeping the text; at most one token per frame; equal texts are merged.
+pub fn Decoder.beam_rnnt(dc: Decoder, ep: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let ihc = IhCache { ids: [], rows: [] }
+    let hyps: Vec<Hyp> = [Hyp { st: dc.start(lang), logp: 0.0f32, toks: [], pending: false }]
+    for i in 0..t {
+        let nh = hyps.len()
+        let hrows: Vec<f32> = Vec.filled(nh * jd, 0.0f32)
+        for j in 0..nh {
+            for c in 0..jd {
+                hrows[j * jd + c] = dam.num.tanh(ep[i * jd + c] + hyps[j].st.out[c])
+            }
+        }
+        let lg = out.run(hrows, nh)
+        let vn = lg.len() / nh
+        // (score, hypothesis, output index), best first
+        let cs: Vec<f32> = []
+        let ch: Vec<u64> = []
+        let ck: Vec<u64> = []
+        for hi in 0..nh {
+            let o = hi * vn
+            let m = std.f32.MIN
+            for k in 0..vn {
+                m = fmax(m, lg[o + k])
+            }
+            let sm = 0.0f32
+            for k in 0..vn {
+                sm = sm + dam.num.exp(lg[o + k] - m)
+            }
+            let lse = m + dam.num.Libm.logf(sm)
+            for k in 0..vn {
+                let score = hyps[hi].logp + lg[o + k] - lse
+                if cs.len() < beam || total_gt(score, cs[cs.len() - 1]) {
+                    let pos = cs.len()
+                    for q in 0..cs.len() {
+                        if total_gt(score, cs[q]) {
+                            pos = q
+                            break
+                        }
+                    }
+                    cs.push(score)
+                    ch.push(hi)
+                    ck.push(k)
+                    let q = cs.len() - 1
+                    while q > pos {
+                        cs[q] = cs[q - 1]
+                        ch[q] = ch[q - 1]
+                        ck[q] = ck[q - 1]
+                        q -= 1
+                    }
+                    cs[pos] = score
+                    ch[pos] = hi
+                    ck[pos] = k
+                    if cs.len() > beam {
+                        cs.truncate(beam)
+                        ch.truncate(beam)
+                        ck.truncate(beam)
+                    }
+                }
+            }
+        }
+        let next: Vec<Hyp> = []
+        for q in 0..cs.len() {
+            let id = ids[ck[q]]
+            let hy = hyps[ch[q]].duplicate()
+            hy.logp = cs[q]
+            if id != 0 {
+                hy.toks.push(Token { id, frame: i })
+                hy.pending = true
+            }
+            merge(mut next, move hy)
+        }
+        let pend: Vec<u64> = []
+        for j in 0..next.len() {
+            if next[j].pending {
+                pend.push(j)
+                next[j].pending = false
+            }
+        }
+        advance_batch(dc, mut next, pend, mut ihc)
+        hyps = next
+    }
+    if hyps.is_empty() {
+        return []
+    }
+    let b: u64 = 0
+    for j in 1..hyps.len() {
+        if !total_gt(hyps[b].logp, hyps[j].logp) {
+            b = j
+        }
+    }
+    hyps[b].toks.clone()
+}
+
 /// TDT decoding of the encoder output (t x encoder dim): beam search for `beam` > 1, else greedy.
 pub fn Decoder.search(dc: Decoder, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
     let ep = dc.j_enc.run(enc, t)
@@ -748,4 +1060,137 @@ test "total_gt orders as Rust's total_cmp" {
     assert total_gt(-1.0f32, -2.0f32)
     assert !total_gt(-3.5f32, -3.5f32)
     assert total_gt(std.f32.MIN, -std.f32.INFINITY)
+}
+
+/// A small decoder for the tests: dec_dim 4, vocabulary 5, `context` tokens, the second convolution of width `k2`
+/// (none for 0); RNN-T, no LSTM; the joiner's output gives `favour` the largest logit whatever the input.
+priv fn tiny(context: u64, k2: u64, favour: u64) -> Decoder needs { dam.q8.Kern } {
+    let d: u64 = 4
+    let v: u64 = 5
+    let emb_q: Vec<f32> = []
+    for i in 0..v * d {
+        emb_q.push((i * 7 % 11).to_f32() - 5.0f32)
+    }
+    let emb_s: Vec<f32> = [0.1f32, 0.2f32, 0.15f32, 0.05f32, 0.3f32]
+    let k1 = if k2 > 1 { context + 1 - k2 } else { context }
+    let conv: Vec<f32> = []
+    for i in 0..d * 4 * k1 {
+        conv.push(((i * 13 % 17).to_f32() - 8.0f32) * 0.05f32)
+    }
+    let c2: Vec<Conv2> = []
+    if k2 > 1 {
+        let dw_w: Vec<f32> = []
+        for i in 0..d * k2 {
+            dw_w.push(((i * 5 % 7).to_f32() - 3.0f32) * 0.2f32)
+        }
+        let dw_b: Vec<f32> = [0.1f32, -0.2f32, 0.05f32, 0.0f32]
+        let wi: Vec<f32> = []
+        for i in 0..d * d {
+            wi.push(((i * 3 % 13).to_f32() - 6.0f32) * 0.1f32)
+        }
+        let wo: Vec<f32> = []
+        for i in 0..d * (d / 2) {
+            wo.push(((i * 11 % 9).to_f32() - 4.0f32) * 0.15f32)
+        }
+        c2.push(Conv2 { k2, dw_w, dw_b, lin_in: dam.linear.Linear.from_rows(wi, d, d, [0.01f32, 0.02f32, -0.03f32, 0.04f32]), lin_out: dam.linear.Linear.from_rows(wo, d, d / 2, []), gate: 0.7f32 })
+    }
+    let none: Vec<f32> = []
+    let eye: Vec<f32> = []
+    for i in 0..d * d {
+        eye.push(if i / d == i % d { 1.0f32 } else { 0.0f32 })
+    }
+    let jo: Vec<f32> = Vec.filled(v * d, 0.0f32)
+    let jb: Vec<f32> = Vec.filled(v, 0.0f32)
+    jb[favour] = 100.0f32
+    let ids: Vec<u64> = []
+    for i in 0..v {
+        ids.push(i)
+    }
+    Decoder {
+        emb_q, emb_s, dec_dim: d, context, k1, conv, c2, lstm: false,
+        ih: dam.linear.Linear.from_rows(none, 0, 0, []), hh: dam.linear.Linear.from_rows(none, 0, 0, []), proj: dam.linear.Linear.from_rows(none, 0, 0, []),
+        gate: 0.0f32, hidden: 0, lang_dec: [],
+        j_enc: dam.linear.Linear.from_rows(eye, d, d, []), j_dec: dam.linear.Linear.from_rows(eye, d, d, []),
+        j_out: [dam.linear.Linear.from_rows(jo, v, d, jb)], j_ids: [ids], tdt: false, dur: dam.linear.Linear.from_rows(none, 0, 0, []),
+    }
+}
+
+test "the second decoder convolution, written out" {
+    provide { dam.q8.Kern } {
+        provide { std.tasks.PoolTasks } {
+            let dc = tiny(3, 2, 0)
+            let ctx: Vec<u64> = [4, 1, 3, 2]
+            let y = decoder_y(dc, ctx)
+            // by hand: embeddings of the last 3 tokens, the grouped convolution (2 taps) at offsets 0 and 1 with ReLU,
+            // the depthwise convolution over them, value * SiLU(gate), the linear out, the gated residual
+            let d: u64 = 4
+            let e: Vec<f32> = []
+            for t in [1u64, 3, 2] {
+                for c in 0..d {
+                    e.push(dc.emb_q[t * d + c] * dc.emb_s[t])
+                }
+            }
+            let h1: Vec<f32> = Vec.filled(2 * d, 0.0f32)
+            for t in 0..2u64 {
+                for o in 0..d {
+                    let a = 0.0f32
+                    for k in 0..2u64 {
+                        for i in 0..4u64 {
+                            a = std.f32.fma(dc.conv[(o * 4 + i) * 2 + k], e[(t + k) * d + (o / 4) * 4 + i], a)
+                        }
+                    }
+                    h1[t * d + o] = if a > 0.0f32 { a } else { 0.0f32 }
+                }
+            }
+            let c2 = dc.c2[0]
+            let dw: Vec<f32> = []
+            for o in 0..d {
+                dw.push(c2.dw_b[o] + c2.dw_w[o * 2] * h1[o] + c2.dw_w[o * 2 + 1] * h1[d + o])
+            }
+            let vg = c2.lin_in.run(dw, 1)
+            let mid: Vec<f32> = []
+            for j in 0..2u64 {
+                let g = vg[2 + j]
+                mid.push(vg[j] * (g * dam.num.sigmoid(g)))
+            }
+            let res = c2.lin_out.run(mid, 1)
+            for o in 0..d {
+                assert y[o].to_bits() == (h1[d + o] + 0.7f32 * res[o]).to_bits()
+            }
+            // the batched path gives the same bits as one context at a time
+            let c1: Vec<u64> = [0, 4, 1]
+            let both: Vec<Vec<u64>> = [ctx.slice(1, 4), c1.clone()]
+            let ys = decoder_ys(dc, both)
+            let y1 = decoder_y(dc, c1)
+            for o in 0..d {
+                assert ys[o].to_bits() == y[o].to_bits()
+                assert ys[d + o].to_bits() == y1[o].to_bits()
+            }
+            // without it, the stateless convolution over all `context` tokens
+            let dn = tiny(2, 0, 0)
+            let yn = decoder_y(dn, ctx)
+            assert yn.len() == 4
+            let yb = decoder_ys(dn, [ctx.slice(2, 4)])
+            for o in 0..d {
+                assert yn[o].to_bits() == yb[o].to_bits()
+            }
+        }
+    }
+}
+
+test "RNN-T greedy: at most MAX_SYMBOLS tokens a frame, none on blank" {
+    provide { dam.q8.Kern } {
+        provide { std.tasks.PoolTasks } {
+            let ep: Vec<f32> = Vec.filled(4 * 4, 0.1f32)
+            let dc = tiny(2, 0, 3)
+            let toks = dc.greedy_ep(ep, 4, 0)
+            assert toks.len() == 4 * MAX_SYMBOLS
+            assert toks[0].id == 3 && toks[0].frame == 0 && toks[MAX_SYMBOLS].frame == 1
+            let st = dc.start(0)
+            let more = dc.greedy_rnnt(mut st, ep, 2, 0, 10)
+            assert more.len() == 2 * MAX_SYMBOLS && more[0].frame == 10
+            let blank = tiny(2, 0, 0)
+            assert blank.greedy_ep(ep, 4, 0).is_empty()
+        }
+    }
 }
