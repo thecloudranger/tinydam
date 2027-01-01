@@ -1,8 +1,38 @@
-# tinydam
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img alt="tinydam" src="docs/logo-light.png" width="340">
+  </picture>
+</p>
 
-tinydam turns Arabic and English speech into text on a Mac. It runs TinyASR's models on the Mac's GPU through Metal, or on the CPU. The Arabic model covers Modern Standard Arabic and eleven dialects. The English model also covers Spanish, Italian and Portuguese. tinydam can tell speakers apart, transcribe a recording that switches between Arabic and English, and transcribe live from the microphone.
+<h3 align="center">Arabic and English speech to text on your Mac.<br>Two hours of audio in 41 seconds.</h3>
 
-tinydam is written from scratch in [Blood](https://blood-lang.org). Its text is byte-identical to the output of TinyASR's own Rust program on every recording we tested. It is inspired by Blood ports of TinyASR.
+<p align="center">
+<a href="https://github.com/thecloudranger/tinydam/releases/latest"><img alt="release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-c8102e?style=flat-square&labelColor=1c1d1f"></a> <a href="https://blood-lang.org"><img alt="written in Blood" src="https://img.shields.io/badge/written%20in-Blood-c8102e?style=flat-square&labelColor=1c1d1f"></a> <img alt="macOS Apple silicon" src="https://img.shields.io/badge/macOS-Apple%20silicon-6e0a1a?style=flat-square&labelColor=1c1d1f"> <img alt="GPU Metal" src="https://img.shields.io/badge/GPU-Metal-6e0a1a?style=flat-square&labelColor=1c1d1f"> <a href="https://huggingface.co/TelegramMessenger/TinyASR"><img alt="models TinyASR" src="https://img.shields.io/badge/models-TinyASR-a45a3a?style=flat-square&labelColor=1c1d1f"></a> <a href="LICENSE"><img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-a45a3a?style=flat-square&labelColor=1c1d1f"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#use">Use</a> ·
+  <a href="#arabic-and-english-in-one-recording">Arabic + English</a> ·
+  <a href="#speakers">Speakers</a> ·
+  <a href="#live">Live</a> ·
+  <a href="#results">Results</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#credits-and-license">Credits</a>
+</p>
+
+<p align="center"><img alt="tinydam vs TinyASR's Rust: up to 2.5x faster on the same CPU" src="docs/hero.png" width="100%"></p>
+
+Give it a recording, or talk to it. tinydam runs [TinyASR](https://github.com/dkaraush/tinyasr)'s speech models on the Mac's GPU through Metal, or on the CPU, so there is no API key and no per-minute bill.
+
+- **Arabic:** Modern Standard Arabic and eleven dialects, from Egyptian and Levantine to Gulf, Maghrebi and Sudanese.
+- **English**, plus Spanish, Italian and Portuguese.
+- **Both in one recording** with `--mix`, for meetings that switch between Arabic and English.
+- **Who spoke when**, with a 14 MB speaker model that ships with the release.
+- **Live** from the microphone.
+
+tinydam is written from scratch in [Blood](https://blood-lang.org). It writes exactly the text TinyASR's own Rust program writes, and it is inspired by Blood ports of TinyASR.
 
 ## What you need
 
@@ -63,15 +93,19 @@ English:
 tinydam transcribe models/en-es-it-pt.tzf meeting.wav --lang en
 ```
 
-A recording that switches between Arabic and English, such as a meeting that opens with Arabic greetings:
+## Arabic and English in one recording
+
+For a meeting that opens with Arabic greetings and carries on in English:
 
 ```sh
 tinydam transcribe models/ar.tzf meeting.wav --lang ar --mix models/en-es-it-pt.tzf:en
 ```
 
-With `--mix`, tinydam cuts the recording into pieces at pauses and decodes each piece with both models. It keeps the text of the model that is surer of its words. A sentence that switches language in the middle goes to one model as a whole.
+tinydam cuts the recording at pauses and runs both models on each piece. It keeps the text of the model that is surer of its words. A sentence that switches language in the middle goes to one model as a whole.
 
-Label speakers:
+## Speakers
+
+Label who speaks:
 
 ```sh
 tinydam transcribe models/ar.tzf talk.wav --lang ar --speakers auto --speaker-model campplus-16k-common-advanced.campp16
@@ -79,7 +113,7 @@ tinydam transcribe models/ar.tzf talk.wav --lang ar --speakers auto --speaker-mo
 
 With `auto`, tinydam decides how many people speak, up to 12. `--speakers 3` asks for exactly three.
 
-Other options:
+### Other options
 
 | Option | What it does |
 |---|---|
@@ -88,7 +122,9 @@ Other options:
 | `--cpu` | Runs on the CPU with TinyASR's int8 arithmetic. The text matches TinyASR's CPU output. |
 | `tinydam diarize` | Prints speaker turns only, as RTTM. |
 
-Live from the microphone:
+## Live
+
+From the microphone:
 
 ```sh
 tinydam live models/ar.tzf --lang ar --partials
@@ -97,6 +133,8 @@ tinydam live models/ar.tzf --lang ar --partials
 Live mode works with the Arabic and the English model. It prints each sentence once it is final. With `--partials` it also shows the words as they arrive. It uses beam 4, as TinyASR's live session does. `--wav FILE.wav` plays a file through it instead of the microphone.
 
 ## Results
+
+<p align="center"><img alt="tinydam results card" src="docs/results.png" width="100%"></p>
 
 We measured on a MacBook Pro with an M1 Pro and 16 GB of memory. Times cover the whole run, loading the models included. The Arabic recordings are public YouTube videos, from 12 minutes to 2 hours long. The English recordings are two work meetings, which we don't publish.
 
@@ -129,9 +167,11 @@ WER here counts English words only, against the Whisper English transcript, so t
 
 ### Matching TinyASR
 
-tinydam's text is byte-identical to TinyASR's Rust program at commit c2e03f2 on all eight recordings: the GPU path matches its f32 output, and `--cpu` matches its int8 output. Beam 4 output matches too, everywhere we have a Rust reference for it.
+tinydam's text is byte-identical to TinyASR's Rust program at commit c2e03f2. The GPU path matches its f32 output, `--cpu` matches its int8 output, and beam 4 matches too.
 
-### Speakers
+On the same CPU, tinydam is 1.3 to 2.5 times as fast as TinyASR's Rust, and 5.7 to 7.7 times as fast when it uses the GPU.
+
+### Speaker labels
 
 Diarization error rate (DER) is the share of speech that is missed, or given to the wrong speaker, measured against the reference transcripts' speaker labels with 0.25 s of slack at each change.
 
