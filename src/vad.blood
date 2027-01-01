@@ -108,7 +108,7 @@ priv fn im2col(x: [f32], nc: u64, frames: u64, ch: u64, out_frames: u64, stride:
 
 /// The LSTM's input product (nc x 512, with both biases) of chunks: `xs` holds each chunk's 64 samples of context
 /// then its 512 samples (nc x 576).
-priv fn front(v: Vad, xs: [f32], nc: u64) -> Vec<f32> {
+priv fn front(v: Vad, xs: [f32], nc: u64) -> Vec<f32> needs { dam.q8.Kern } {
     // context + chunk, reflect-padded by 64 on the right; STFT frames: 4 per chunk
     let n = CTX + CHUNK
     let t: u64 = 4
@@ -128,7 +128,7 @@ priv fn front(v: Vad, xs: [f32], nc: u64) -> Vec<f32> {
             }
         }
     }
-    let spec = v.basis.apply(frames, nc * t)
+    let spec = v.basis.apply_k(frames, nc * t)
     let h: Vec<f32> = Vec.filled(nc * t * 129, 0.0f32)
     for r in 0..nc * t {
         for k in 0..129 {
@@ -144,18 +144,18 @@ priv fn front(v: Vad, xs: [f32], nc: u64) -> Vec<f32> {
         let st = v.strides[i]
         let out_t = (fr - 1) / st + 1
         let col = im2col(h, nc, fr, ch, out_t, st)
-        h = c.apply(col, nc * out_t)
+        h = c.apply_k(col, nc * out_t)
         relu(mut h)
         fr = out_t
         ch = c.n
     }
     // one frame of 128 per chunk
-    v.w_ih.apply(h, nc)
+    v.w_ih.apply_k(h, nc)
 }
 
 /// One LSTM step (gates i, f, g, o) from its input product `gi` (at gi[o..]), then the probability.
-priv fn step(v: Vad, mut st: VadState, gi: [f32], o: u64) -> f32 {
-    let gh = v.w_hh.apply(st.h, 1)
+priv fn step(v: Vad, mut st: VadState, gi: [f32], o: u64) -> f32 needs { dam.q8.Kern } {
+    let gh = v.w_hh.apply_k(st.h, 1)
     for j in 0..H {
         let i = dam.num.sigmoid(gi[o + j] + gh[j])
         let f = dam.num.sigmoid(gi[o + H + j] + gh[H + j])
@@ -173,7 +173,7 @@ priv fn step(v: Vad, mut st: VadState, gi: [f32], o: u64) -> f32 {
 }
 
 /// Speech probability of the next 512 samples `x` (vad.rs `Vad::chunk`).
-pub fn Vad.chunk(v: Vad, mut st: VadState, x: [f32]) -> f32 {
+pub fn Vad.chunk(v: Vad, mut st: VadState, x: [f32]) -> f32 needs { dam.q8.Kern } {
     let xs: Vec<f32> = Vec.filled(CTX + CHUNK, 0.0f32)
     for i in 0..CTX {
         xs[i] = st.ctx[i]
@@ -205,7 +205,7 @@ priv fn chunk_inputs(audio: [f32], c0: u64, c1: u64) -> Vec<f32> {
 }
 
 /// The LSTM input products of chunks c0..c1, computed in blocks on the pool.
-priv fn fronts(v: Vad, audio: [f32], c0: u64, c1: u64) -> Vec<Vec<f32>> needs { std.tasks.Tasks } {
+priv fn fronts(v: Vad, audio: [f32], c0: u64, c1: u64) -> Vec<Vec<f32>> needs { dam.q8.Kern, std.tasks.Tasks } {
     let bs: Vec<u64> = []
     let c = c0
     while c < c1 {
@@ -216,7 +216,7 @@ priv fn fronts(v: Vad, audio: [f32], c0: u64, c1: u64) -> Vec<Vec<f32>> needs { 
 }
 
 /// The probability of every whole chunk of `audio`, in order from a fresh state.
-pub fn Vad.probs(v: Vad, audio: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+pub fn Vad.probs(v: Vad, audio: [f32]) -> Vec<f32> needs { dam.q8.Kern, std.tasks.Tasks } {
     let nch = audio.len() / CHUNK
     let st = VadState.new()
     let out: Vec<f32> = []
@@ -238,7 +238,7 @@ pub fn Vad.probs(v: Vad, audio: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
 /// The speech flag of every 40 ms frame of `audio` (whole frames, the last one zero-padded), as TinyASR's file mode
 /// hears them (file.rs `heard_to`): speech from p > on until p <= off; a frame's flag is the state after the last
 /// chunk that ends inside it or before it.
-pub fn Vad.flags(v: Vad, audio: [f32], on: f32, off: f32) -> Vec<bool> needs { std.tasks.Tasks } {
+pub fn Vad.flags(v: Vad, audio: [f32], on: f32, off: f32) -> Vec<bool> needs { dam.q8.Kern, std.tasks.Tasks } {
     let nf = (audio.len() + FR - 1) / FR
     let padded = nf * FR
     let nch = padded / CHUNK

@@ -4,7 +4,7 @@ Package {
     entry: "dam.main"
     src: "src"
     ffi: Ffi {
-        symbols: ["logf", "atanf", "cosf", "sinf", "log", "cos", "pow", "__sincos_stret", "dam_mtl_*", "dam_mic_*", "dam_q8_*"]
+        symbols: ["dam_libm_*", "dam_mtl_*", "dam_mic_*", "dam_q8_*"]
         macos: Link {
             c_sources: ["src/metal/bridge.m", "src/audio/mic.m", "src/cpu/q8.c"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions"]

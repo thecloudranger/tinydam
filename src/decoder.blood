@@ -94,7 +94,7 @@ pub fn load(z: dam.tzf.Tzf, q8: bool) -> Decoder needs { dam.q8.Kern } fails { d
     }
     let (jq, js) = z.row_codes("joiner.output_linear.weight")?
     // QuantF on the integer path: activations at 16 bits (kernels.rs `QuantF::new`)
-    let jwide = q8 && jdim % 16 == 0
+    let jwide = q8 && jdim % 16 == 0 && !dam.q8.wasm()
     let jc: Vec<i8> = []
     if jwide {
         let (c, _) = z.int_codes("joiner.output_linear.weight")?
@@ -168,7 +168,9 @@ priv fn emb_row(dc: Decoder, id: u64) -> Vec<f32> {
 
 /// Grouped convolution (groups of 4 channels) over the last `context` embeddings, ReLU (model.rs `decoder_y`
 /// with kernels.rs `dec_conv_g4`: per output, one fused chain over taps, then the group's 4 inputs).
-priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> {
+priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> needs { dam.q8.Kern } {
+    // TinyASR's wasm build rounds each product, then the sum
+    let w = dam.q8.wasm()
     let d = dc.dec_dim
     let c = dc.context
     let rows: Vec<f32> = Vec.filled(c * d, 0.0f32)
@@ -185,10 +187,11 @@ priv fn decoder_y(dc: Decoder, ctx: [u64]) -> Vec<f32> {
         let a = 0.0f32
         for k in 0..c {
             for i in 0..4 {
-                a = std.f32.fma(dc.conv[(o * 4 + i) * c + k], rows[k * d + g * 4 + i], a)
+                a = if w { dc.conv[(o * 4 + i) * c + k] * rows[k * d + g * 4 + i] + a } else { std.f32.fma(dc.conv[(o * 4 + i) * c + k], rows[k * d + g * 4 + i], a) }
             }
         }
-        y[o] = if a > 0.0f32 { a } else { 0.0f32 }
+        // ReLU: NEON max gives +0 for -0; wasm pmax keeps the -0
+        y[o] = if w { (if a < 0.0f32 { 0.0f32 } else { a }) } else if a > 0.0f32 { a } else { 0.0f32 }
     }
     y
 }

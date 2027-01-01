@@ -25,6 +25,9 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
+#include "rlibm.h"
+#include "wnum.h"
+
 static void need(int ok) {
     if (!ok) {
         abort();
@@ -42,11 +45,12 @@ int32_t dam_q8_caps(void) {
     return (has_feature("hw.optional.arm.FEAT_DotProd") ? 1 : 0) | (has_feature("hw.optional.arm.FEAT_I8MM") ? 2 : 0);
 }
 
-// 1: the sdot kernels, 0: portable C; decided once (TINYDAM_KERNEL=scalar forces the portable loops)
+// 1: the sdot kernels, 0: portable C, 2: the arithmetic of TinyASR's WebAssembly build (src/cpu/wnum.h); decided
+// once (TINYDAM_KERNEL=scalar forces the portable loops, TINYDAM_KERNEL=wasm the wasm arithmetic)
 static int path = -1;
 
 static void dam_q8_force_path(int32_t p) {
-    path = (p == 1 && (dam_q8_caps() & 1)) ? 1 : 0;
+    path = p == 2 ? 2 : (p == 1 && (dam_q8_caps() & 1)) ? 1 : 0;
 }
 
 static int kernel_path(void) {
@@ -55,6 +59,9 @@ static int kernel_path(void) {
         int p = (dam_q8_caps() & 1) ? 1 : 0;
         if (e != NULL && strcmp(e, "scalar") == 0) {
             p = 0;
+        }
+        if (e != NULL && strcmp(e, "wasm") == 0) {
+            p = 2;
         }
         path = p;
     }
@@ -132,6 +139,10 @@ static void quant8(const float *x, float inv, int8_t *out, uint64_t n) {
 void dam_q8_quant(const float *a, size_t na, uint64_t m, uint64_t k, uint64_t g, int8_t *q, size_t nq, float *s, size_t ns) {
     uint64_t ng = k / g;
     need(g % 16 == 0 && k % g == 0 && na >= m * k && nq >= m * k && ns >= m * ng);
+    if (kernel_path() == 2) {
+        w_quant_rows(a, m, k, g, q, s);
+        return;
+    }
     for (uint64_t r = 0; r < m; r++) {
         for (uint64_t c = 0; c < ng; c++) {
             const float *x = a + r * k + c * g;
@@ -325,7 +336,9 @@ void dam_q8_gemm(const int8_t *q, size_t nq, const float *sa, size_t nsa, uint64
                 uint64_t st = cols == 8 ? stride : 8;
                 const int8_t *ar = q + r * k;
                 const float *sr = sa + r * ng;
-                if (dot) {
+                if (dot == 2) {
+                    w_gemm_rows(R, int4, ar, sr, wpn, swp, k, ng, g, bias + j0, dst, st);
+                } else if (dot) {
                     dot_fn f = R == 8 ? f8 : R == 4 ? f4 : R == 2 ? f2 : f1;
                     f(ar, sr, wpn, swp, k, ng, g, bias + j0, dst, st);
                 } else {
@@ -353,6 +366,10 @@ void dam_q8_keys(const float *src, size_t nsrc, uint64_t stride, uint64_t col0, 
     uint64_t pb = dh * 8;
     need(g % 16 == 0 && dh % g == 0 && g <= 64 && tk > 0 && nsrc >= (tk - 1) * stride + col0 + dh);
     need(nw >= np * pb && ns >= np * ng * 8);
+    if (kernel_path() == 2) {
+        w_keys(src, stride, col0, tk, dh, g, w, s);
+        return;
+    }
     int8_t qrow[64];
     for (uint64_t j = 0; j < tk; j++) {
         uint64_t jp = j / 8, o = j % 8;
@@ -382,6 +399,10 @@ void dam_q8_values(const float *v, size_t nv, uint64_t stride, uint64_t col0, ui
     uint64_t np = (dh + 7) / 8;
     uint64_t pb = kp * 8;
     need(tk > 0 && dh > 0 && nv >= (tk - 1) * stride + col0 + dh && nw >= np * pb && ns >= np * ng * 8);
+    if (kernel_path() == 2) {
+        w_values(v, stride, col0, tk, dh, w, s);
+        return;
+    }
     float tile[8][64];
     int8_t qbuf[64];
     for (uint64_t jp = 0; jp < np; jp++) {
@@ -444,6 +465,14 @@ static inline float32x4_t exp2_poly(float32x4_t t) {
 // a * softplus(b v - shift) - 0.08 v - c over x[from .. from + n], n a multiple of 16 (kernels.rs
 // `swoosh_affine4`, its NEON part; the caller does the tail)
 void dam_q8_swoosh(float *x, size_t nx, uint64_t from, uint64_t n, float a, float b, float shift, float c) {
+    if (kernel_path() == 2) {
+        // wasm: 4 values at a time (n a multiple of 4)
+        need(n % 4 == 0 && from + n <= nx);
+        for (uint64_t i = 0; i < n; i++) {
+            x[from + i] = w_swoosh(x[from + i], a, b, shift, c);
+        }
+        return;
+    }
     need(n % 16 == 0 && from + n <= nx);
     float32x4_t va = vdupq_n_f32(a), vb = vdupq_n_f32(b), vns = vdupq_n_f32(-shift), vnc = vdupq_n_f32(-c);
     float32x4_t v008 = vdupq_n_f32(0.08f), vz = vdupq_n_f32(0.0f), vn126 = vdupq_n_f32(-126.0f);
@@ -467,6 +496,11 @@ void dam_q8_swoosh(float *x, size_t nx, uint64_t from, uint64_t n, float a, floa
 // x[from .. from + n] = exp(x - max) (n a multiple of 16, the NEON part of kernels.rs `softmax_inplace`); returns
 // their sum as its 16 lanes add up
 float dam_q8_softmax_exp(float *x, size_t nx, uint64_t from, uint64_t n, float max) {
+    if (kernel_path() == 2) {
+        // wasm: 8 values at a time
+        need(n % 8 == 0 && from + n <= nx);
+        return w_softmax_exp(x + from, n, max);
+    }
     need(n % 16 == 0 && from + n <= nx);
     float32x4_t vm = vdupq_n_f32(max), vl2e = vdupq_n_f32(f32_of_bits(0x3fb8aa3b)), vn126 = vdupq_n_f32(-126.0f);
     float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
@@ -564,6 +598,10 @@ void dam_q8_scale(float *x, size_t nx, uint64_t from, uint64_t to, float s) {
 void dam_q8_panel(const float *x, size_t nx, uint64_t k, const float *w, size_t nw, uint64_t base, const float *init,
                    size_t ni, float *out, size_t nout, uint64_t n, uint64_t j0, uint64_t cols, uint64_t r0, uint64_t r1) {
     need(ni >= 16 && cols <= 16 && r1 * k <= nx && base + k * 16 <= nw && (r1 == 0 || (r1 - 1) * n + j0 + cols <= nout));
+    if (kernel_path() == 2) {
+        w_panel(x, k, w + base, init, out, n, j0, cols, r0, r1);
+        return;
+    }
     float32x4_t i0 = vld1q_f32(init), i1 = vld1q_f32(init + 4), i2 = vld1q_f32(init + 8), i3 = vld1q_f32(init + 12);
     const float *pw = w + base;
     float tmp[16];
@@ -625,6 +663,10 @@ void dam_q8_panel_q8(const float *x, size_t nx, uint64_t k, const float *w, size
                      uint64_t cols, uint64_t r0, uint64_t r1) {
     need(ni >= 16 && cols <= 16 && j0 + 16 <= ns && r1 * k <= nx && base + k * 16 <= nw &&
          (r1 == 0 || (r1 - 1) * n + j0 + cols <= nout));
+    if (kernel_path() == 2) {
+        w_panel_q8(x, k, w + base, s, init, out, n, j0, cols, r0, r1);
+        return;
+    }
     float32x4_t s0 = vld1q_f32(s + j0), s1 = vld1q_f32(s + j0 + 4), s2 = vld1q_f32(s + j0 + 8), s3 = vld1q_f32(s + j0 + 12);
     float32x4_t i0 = vld1q_f32(init), i1 = vld1q_f32(init + 4), i2 = vld1q_f32(init + 8), i3 = vld1q_f32(init + 12);
     const float *pw = w + base;
@@ -676,4 +718,48 @@ void dam_q8_panel_q8(const float *x, size_t nx, uint64_t k, const float *w, size
         vst1q_f32(tmp + 12, vfmaq_f32(i3, a3, s3));
         memcpy(out + r * n + j0, tmp, cols * sizeof(float));
     }
+}
+
+// ------------------------------------------------------------------------------------------------ libm
+
+// The C maths functions for dam.num.Libm: this Mac's libm (TinyASR on ARM), or under the wasm arithmetic the ones
+// TinyASR gets on WebAssembly (src/cpu/rlibm.h). A Rust sin_cos of one f64 is one __sincos_stret call on macOS, a
+// sin and a cos on wasm.
+typedef struct {
+    double s;
+    double c;
+} dam_sincos;
+
+float dam_libm_logf(float x) {
+    return kernel_path() == 2 ? rl_logf(x) : logf(x);
+}
+float dam_libm_atanf(float x) {
+    return kernel_path() == 2 ? rl_atanf(x) : atanf(x);
+}
+float dam_libm_cosf(float x) {
+    return kernel_path() == 2 ? rl_cosf(x) : cosf(x);
+}
+float dam_libm_sinf(float x) {
+    return kernel_path() == 2 ? rl_sinf(x) : sinf(x);
+}
+double dam_libm_log(double x) {
+    return kernel_path() == 2 ? rl_log(x) : log(x);
+}
+double dam_libm_cos(double x) {
+    return kernel_path() == 2 ? rl_cos(x) : cos(x);
+}
+double dam_libm_pow(double x, double y) {
+    return kernel_path() == 2 ? rl_pow(x, y) : pow(x, y);
+}
+dam_sincos dam_libm_sincos(double x) {
+    dam_sincos r;
+    if (kernel_path() == 2) {
+        r.s = rl_sin(x);
+        r.c = rl_cos(x);
+    } else {
+        struct __double2 v = __sincos_stret(x);
+        r.s = v.__sinval;
+        r.c = v.__cosval;
+    }
+    return r;
 }

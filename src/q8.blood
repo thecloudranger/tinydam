@@ -29,6 +29,13 @@ pub shareable extern service Kern {
     fn softmax_exp16(mut x: [f32], from: u64, n: u64, max: f32) -> f32 = "dam_q8_softmax_exp"
 }
 
+/// Whether the kernels compute as TinyASR's WebAssembly build does (TINYDAM_KERNEL=wasm, and the WebAssembly
+/// build of tinydam): unfused multiply-adds, its lane orders and rounding, 4-wide SwooshL / SwooshR, 8-wide
+/// softmax, and `QuantF` layers in f32 (no 16-bit activations off ARM).
+pub fn wasm() -> bool needs { Kern } {
+    Kern.path() == 2
+}
+
 /// Products smaller than this (multiply-adds) stay on one thread (par.rs `MIN_WORK`).
 pub const MIN_WORK: u64 = 524_288
 
@@ -218,7 +225,8 @@ pub fn attn_wv(att: [f32], rows: u64, tk: u64, v: [f32], dh: u64, stride: u64, c
 
 /// dam.num.swoosh with its NEON part in C (the same operations, so the same bits; checked by the tests below).
 pub fn swoosh(mut x: [f32], from: u64, to: u64, shift: f32, c: f32) needs { Kern } {
-    let n16 = (to - from) / 16 * 16
+    // the vector part: 16 values at a time on ARM, 4 in TinyASR's wasm build
+    let n16 = if wasm() { (to - from) / 4 * 4 } else { (to - from) / 16 * 16 }
     if n16 > 0 {
         Kern.swoosh16(mut x, from, n16, 1.0f32, 1.0f32, shift, c)
     }
@@ -242,7 +250,7 @@ pub fn softmax(mut x: [f32], from: u64, to: u64) needs { Kern } {
     if to <= from {
         return
     }
-    let n16 = (to - from) / 16 * 16
+    let n16 = if wasm() { (to - from) / 8 * 8 } else { (to - from) / 16 * 16 }
     let m = Kern.max(x, from, to)
     let sum = if n16 > 0 { Kern.softmax_exp16(mut x, from, n16, m) } else { 0.0f32 }
     for j in from + n16..to {

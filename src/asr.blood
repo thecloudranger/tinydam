@@ -893,7 +893,7 @@ pub fn Model.transcribe_file(m: Model, audio: [f32], lang: u64, vad: dam.vad.Vad
 }
 
 /// The Silero speech flag of every 40 ms frame, with this model's thresholds.
-pub fn Model.speech_flags(m: Model, audio: [f32], vad: dam.vad.Vad, mut tm: Times) -> Vec<bool> needs { std.tasks.Tasks } {
+pub fn Model.speech_flags(m: Model, audio: [f32], vad: dam.vad.Vad, mut tm: Times) -> Vec<bool> needs { dam.q8.Kern, std.tasks.Tasks } {
     let s0 = std.perf.now_ns()
     let vf = vad.flags(audio, m.vad_on, m.vad_off)
     tm.vad += std.perf.now_ns() - s0

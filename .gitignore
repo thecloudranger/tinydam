@@ -11,3 +11,4 @@ media/
 *.onnx
 .DS_Store
 __pycache__/
+web/dist/
