@@ -7,7 +7,8 @@
 ///     `--cpu-lanes N` (GPU file mode) also runs N cuttings on the CPU, in f32 so the text is the GPU's, over the
 ///     last TINYDAM_CPU_SHARE percent of the recording (15 by default). Off by default: it gains about 10%.
 ///     `--beam N` decodes each piece with TinyASR's TDT beam search of width N (its library default is 4; 1, the
-///     default here, is greedy). Beam 4 is about 1 WER point better, and 8-40% slower on the CPU, 2.4-3.8x on the GPU.
+///     default for files, is greedy; `live` defaults to 4, as TinyASR's Session). Beam 4 is about 1 WER point better,
+///     and 8-41% slower on the CPU, 1.3-1.7x on the GPU.
 ///     The recording is cut at pauses by Silero VAD, as TinyASR's file mode does (its only file mode); `--fixed`
 ///     cuts it into plain 20 s pieces instead (phases 1 and 2). `--words` is `--format tsv`: start_ms, end_ms, word.
 ///     The VAD model is silero_vad.onnx next to MODEL.tzf unless `--vad-model` says where.
@@ -429,7 +430,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let lang = ""
     let cpu = false
     let cpu_lanes: u64 = 0
-    let beam: u64 = 1
+    let beam: u64 = 0
     let f32_path = false
     let fixed = false
     let vad_model = ""
@@ -614,7 +615,8 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         lo.speakers = speakers.clone()
         lo.smoothing = smoothing
         lo.speaker_model = speaker_model.clone()
-        lo.beam = beam
+        // live matches TinyASR's Session: beam 4 unless --beam says otherwise
+        lo.beam = if beam == 0 { 4 } else { beam }
         return live(pos[1], lang, vad_model, lo)?
     }
     if pos.len() != 3 || !(cmd == "transcribe" || cmd == "compare" || cmd == "stream-tokens" || cmd == "gpu-lanes") || lang.is_empty() {
@@ -649,7 +651,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         }
     }
     let model = loaded
-    model.beam = beam
+    model.beam = if beam == 0 { 1 } else { beam }
     let k = model.lang(lang) catch {
         dam.asr.BadLang { what } => {
             std.sys.Stdio.eprintln("tinydam: $what")
