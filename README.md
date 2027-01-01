@@ -20,6 +20,7 @@
   <a href="#arabic-and-english-in-one-recording">Arabic + English</a> ·
   <a href="#speakers">Speakers</a> ·
   <a href="#live">Live</a> ·
+  <a href="#use-it-in-your-app">In your app</a> ·
   <a href="#results">Results</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="#credits-and-license">Credits</a>
@@ -134,6 +135,67 @@ tinydam live models/ar.tzf --lang ar --partials
 ```
 
 Live mode works with the Arabic and the English model. It prints each sentence once it is final. With `--partials` it also shows the words as they arrive. It uses beam 4, as TinyASR's live session does. `--wav FILE.wav` plays a file through it instead of the microphone.
+
+## Use it in your app
+
+tinydam is one program that prints to stdout, so any app can run it in the background and read the result. Nothing leaves the machine.
+
+**Subtitles for a video:**
+
+```sh
+ffmpeg -i lecture.mp4 -ac 1 -ar 16000 -c:a pcm_s16le lecture.wav
+tinydam transcribe models/ar.tzf lecture.wav --lang ar --format srt > lecture.srt
+```
+
+**A folder of recordings:**
+
+```sh
+for f in calls/*.wav; do
+  tinydam transcribe models/ar.tzf "$f" --lang ar-Gulf --format text > "${f%.wav}.txt"
+done
+```
+
+**Word times for search or highlighting.** `--format tsv` prints one word per line: start and end in milliseconds, then the word. With `--speakers`, a speaker number comes before the word:
+
+```
+0	320	1	رح
+320	840	1	تعطيني
+1280	1800	1	منافع
+```
+
+**From your code.** Python:
+
+```python
+import subprocess
+
+cmd = ["tinydam", "transcribe", "models/ar.tzf", "call.wav",
+       "--lang", "ar-EG", "--format", "tsv"]
+out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+words = [line.split("\t") for line in out.splitlines()]
+```
+
+Swift, in a Mac app:
+
+```swift
+let p = Process()
+p.executableURL = URL(fileURLWithPath: "/usr/local/bin/tinydam")
+p.arguments = ["transcribe", modelPath, wavPath, "--lang", "ar", "--format", "srt"]
+let pipe = Pipe()
+p.standardOutput = pipe
+try p.run()
+let srt = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+p.waitUntilExit()
+```
+
+tinydam exits with 0 when it succeeds. Errors go to stderr.
+
+**Live captions in your app.** `tinydam live --events` prints one line per event, tab-separated, so your app can show the words as people speak. `F` is a final sentence, with its start and end in seconds:
+
+```
+F	8.00	0.00	6.80	رح تعطيني منافع دراسية، منافع مالية...
+```
+
+**In a web page.** The WebAssembly build runs in the visitor's browser, with no server. The [demo page](https://thecloudranger.github.io/tinydam/) is a working example: its code is in [`site/`](site), and [`web/README.md`](web/README.md) describes the worker's messages.
 
 ## Results
 
