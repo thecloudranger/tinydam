@@ -1,1 +1,182 @@
-Arabic speech to text, written in Blood. Inspired by Blood ports of TinyASR. Work in progress.
+# tinydam
+
+tinydam turns Arabic and English speech into text on a Mac. It runs TinyASR's models on the Mac's GPU through Metal, or on the CPU. The Arabic model covers Modern Standard Arabic and eleven dialects. The English model also covers Spanish, Italian and Portuguese. tinydam can tell speakers apart, transcribe a recording that switches between Arabic and English, and transcribe live from the microphone.
+
+tinydam is written from scratch in [Blood](https://blood-lang.org). Its text is byte-identical to the output of TinyASR's own Rust program on every recording we tested. It is inspired by Blood ports of TinyASR.
+
+## What you need
+
+- A Mac with Apple silicon (M1 or later), on macOS 15 or later.
+- About 65 MB of disk for the program and the Arabic model, 105 MB with the English model too.
+- Audio as 16 kHz mono 16-bit WAV. `ffmpeg` converts anything else:
+
+```sh
+ffmpeg -i talk.mp3 -ac 1 -ar 16000 -c:a pcm_s16le talk.wav
+```
+
+## Install
+
+Download `tinydam-macos-arm64.tar.gz` and `SHA256SUMS` from the latest release, then:
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing
+tar xzf tinydam-macos-arm64.tar.gz
+```
+
+The archive unpacks to a `tinydam-0.1.0` folder with the `tinydam` program and the 16-bit speaker model (`campplus-16k-common-advanced.campp16`, 14 MB). tinydam checks the speaker model's SHA-256 each time it loads it.
+
+The program is signed ad hoc, not notarized. If macOS refuses to open it, clear the download flag with `xattr -d com.apple.quarantine tinydam`.
+
+Get the speech models and the voice detector from TinyASR's model page. You need the English model only for English or mixed recordings:
+
+```sh
+mkdir -p models && cd models
+curl -LO https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/ar.tzf.gz
+curl -LO https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz
+curl -LO https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
+gunzip ar.tzf.gz en-es-it-pt.tzf.gz silero_vad.onnx.gz
+```
+
+tinydam was tested with these files:
+
+| File | SHA-256 |
+|---|---|
+| `ar.tzf` | `9d7104277ee5cb5e6e2b66ad135ea1eea841ea43b1eb4108227e1ad47bcfaf41` |
+| `en-es-it-pt.tzf` | `93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3` |
+| `silero_vad.onnx` | `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31` |
+
+Keep `silero_vad.onnx` next to the models, or pass `--vad-model PATH`.
+
+## Use
+
+Transcribe a file:
+
+```sh
+tinydam transcribe models/ar.tzf talk.wav --lang ar
+```
+
+Choose the dialect with `--lang`: `ar` (Modern Standard Arabic), `ar-EG`, `ar-Levantine`, `ar-Gulf`, `ar-IQ`, `ar-MA`, `ar-DZ`, `ar-TN`, `ar-LY`, `ar-SD`, `ar-YE` or `ar-MR`.
+
+English:
+
+```sh
+tinydam transcribe models/en-es-it-pt.tzf meeting.wav --lang en
+```
+
+A recording that switches between Arabic and English, such as a meeting that opens with Arabic greetings:
+
+```sh
+tinydam transcribe models/ar.tzf meeting.wav --lang ar --mix models/en-es-it-pt.tzf:en
+```
+
+With `--mix`, tinydam cuts the recording into pieces at pauses and decodes each piece with both models. It keeps the text of the model that is surer of its words. A sentence that switches language in the middle goes to one model as a whole.
+
+Label speakers:
+
+```sh
+tinydam transcribe models/ar.tzf talk.wav --lang ar --speakers auto --speaker-model campplus-16k-common-advanced.campp16
+```
+
+With `auto`, tinydam decides how many people speak, up to 12. `--speakers 3` asks for exactly three.
+
+Other options:
+
+| Option | What it does |
+|---|---|
+| `--format text\|tsv\|srt\|vtt` | Plain text, words with times, or subtitles. With speakers on, SRT and VTT say who speaks. |
+| `--beam 4` | TinyASR's beam search. About 1 point fewer word errors, for 1.3 to 1.7 times the time on the GPU. Not with `--mix`. |
+| `--cpu` | Runs on the CPU with TinyASR's int8 arithmetic. The text matches TinyASR's CPU output. |
+| `tinydam diarize` | Prints speaker turns only, as RTTM. |
+
+Live from the microphone:
+
+```sh
+tinydam live models/ar.tzf --lang ar --partials
+```
+
+Live mode works with the Arabic and the English model. It prints each sentence once it is final. With `--partials` it also shows the words as they arrive. It uses beam 4, as TinyASR's live session does. `--wav FILE.wav` plays a file through it instead of the microphone.
+
+## Results
+
+We measured on a MacBook Pro with an M1 Pro and 16 GB of memory. Times cover the whole run, loading the models included. The Arabic recordings are public YouTube videos, from 12 minutes to 2 hours long. The English recordings are two work meetings, which we don't publish.
+
+### Speed and accuracy
+
+We measured word error rate (WER) against transcripts from TurboScribe, a commercial service built on Whisper, after removing diacritics and punctuation and folding letter variants. TurboScribe makes its own mistakes, so use these numbers to compare settings, not as absolute accuracy.
+
+| Recording | Length | GPU time | CPU time | WER | WER with `--beam 4` |
+|---|---|---|---|---|---|
+| Street interviews, Amman | 12 min | 4.8 s | 5.8 s | 46.7% | 45.0% |
+| Street food, Cairo | 12 min | 4.8 s | 6.0 s | 48.0% | 42.0% |
+| TV interview, markets | 12 min | 6.4 s | 8.8 s | 31.8% | 30.5% |
+| Debate, four speakers | 18 min | 7.3 s | 7.4 s | 20.7% | 19.7% |
+| Podcast, Gulf dialect | 20 min | 6.6 s | 7.8 s | 58.1% | 56.2% |
+| Podcast, Sudanese dialect | 45 min | 15.7 s | 16.8 s | 41.8% | 39.2% |
+| Interview, UAE minister | 55 min | 18.4 s | 17.3 s | 29.4% | 28.9% |
+| News panel, eight speakers | 60 min | 20.9 s | 20.4 s | 15.2% | 14.4% |
+| Tech podcast, Cairo | 122 min | 40.9 s | 46.1 s | 67.5% | 66.4% |
+
+WER is for the GPU path; `--cpu` is within a point. Dialect podcasts that mix in English words score worst.
+
+### English and mixed recordings
+
+| Recording | Length | GPU | CPU | WER | WER with `--mix` |
+|---|---|---|---|---|---|
+| Meeting, English with Arabic greetings | 61 min | 41 s | 21 s | 15.7% | 16.0% |
+| Meeting, English with Arabic small talk | 102 min | 61 s | 37 s | 10.8% | 11.0% |
+
+WER here counts English words only, against TurboScribe's English transcript, so the Arabic pieces that `--mix` writes in Arabic count as errors. On Arabic-only recordings (the debate and the TV interview), `--mix` gives exactly the same text as Arabic alone. `--mix` takes 1.5 to 1.7 times as long as one model.
+
+### Matching TinyASR
+
+tinydam's text is byte-identical to TinyASR's Rust program at commit c2e03f2 on all eight recordings: the GPU path matches its f32 output, and `--cpu` matches its int8 output. Beam 4 output matches too, everywhere we have a Rust reference for it.
+
+### Speakers
+
+Diarization error rate (DER) is the share of speech that is missed, or given to the wrong speaker, measured against TurboScribe's speaker labels with 0.25 s of slack at each change.
+
+| Recording | Speakers | Found | DER |
+|---|---|---|---|
+| Tech podcast, Cairo | 3 | 3 | 4.1% |
+| News panel | 8 | 8 | 5.8% |
+| Debate | 4 | 4 | 8.1% |
+| Interview, UAE minister | 2 | 2 | 14.9% |
+| Podcast, Sudanese dialect | 2 | 2 | 17.2% |
+| Street interviews, Amman | 4 | 4 | 23.5% |
+| Street food, Cairo | 6 | 6 | 48.8% |
+| TV interview, markets | 2 | 2 | 3.2% |
+
+Speaker labels add about 30 seconds per hour of audio. Noisy street recordings, with passers-by talking in the background, are the weak case.
+
+## Build from source
+
+You need Blood 0.0.26 and Xcode's command line tools.
+
+```sh
+make build   # bin/tinydam
+make test
+```
+
+`web/` builds tinydam for the browser as WebAssembly, on one thread or several. See [web/README.md](web/README.md).
+
+To make the 16-bit speaker model yourself, download `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` from sherpa-onnx's [speaker recognition models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) and run:
+
+```sh
+tinydam campp16 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx campplus-16k-common-advanced.campp16
+```
+
+`--speaker-model` also takes the ONNX file as it is.
+
+## Limits
+
+- Runs only on macOS with Apple silicon.
+- Reads only WAV: 16 kHz, mono, 16-bit.
+- Tested with the Arabic and the English model. TinyASR publishes 38 language models. Ten more use the same kind of encoder and will likely work, but are untested. The rest use a newer encoder that tinydam does not read yet.
+- English words inside Arabic sentences come out in Arabic letters, and `--mix` cannot split a sentence between the two languages.
+- Speaker labels tell voices apart. They don't say who the speakers are.
+
+## Credits and license
+
+tinydam follows [TinyASR](https://github.com/dkaraush/tinyasr) by Telegram, as of commit [c2e03f2](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84) (29 December 2026). The speech models are [TinyASR's](https://huggingface.co/TelegramMessenger/TinyASR). Speaker labels use the CAM++ model from [3D-Speaker](https://github.com/modelscope/3D-Speaker). See [NOTICE](NOTICE).
+
+tinydam is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
