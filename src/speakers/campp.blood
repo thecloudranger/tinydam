@@ -12,6 +12,11 @@
 /// - Transitions (BN + ReLU + 1x1 conv), mean + unbiased std pooling, a 1x1 conv to 192 and a BN with no affine part.
 ///
 /// The model is loaded by tensor name (dam.onnx does not walk the graph); every tensor's element count is checked.
+///
+/// Under the wasm arithmetic (dam.q8.wasm(): TINYDAM_KERNEL=wasm, and the WebAssembly build) the layers run in C
+/// instead (dam.q8.Kern.conv2d / conv1d / linear / bn_relu, src/cpu/spk.h): the same chains read in place, a product
+/// and then a sum per step, with the ReLU and the residual sum at the end of each output, so the browser gives the
+/// same bits on any number of threads; the mask's sigmoid takes dam.num.exp.
 namespace dam.speakers.campp
 
 pub const DIM: u64 = 192
@@ -401,7 +406,11 @@ priv fn Campp.stats(c: Campp, feats: [f32], t: u64, mut sums: Vec<f64>) -> Vec<f
         cur = transit(tr, blk, cfull, tp)
     }
     relu(mut cur)
-    // mean and unbiased standard deviation over time
+    pooled(cur, tp, mut sums)
+}
+
+/// Mean and unbiased standard deviation over time of the last transition's 512 channels ([tp][512]).
+priv fn pooled(cur: [f32], tp: u64, mut sums: Vec<f64>) -> Vec<f32> {
     let nc: u64 = 512
     let st: Vec<f32> = Vec.filled(2 * nc, 0.0f32)
     for ch in 0..nc {
@@ -432,10 +441,11 @@ priv fn total(x: [f32]) -> f64 {
 }
 
 /// The embedding of t frames (t x 80 features, mean-normalised); t must be at least 3.
-pub fn Campp.embed(c: Campp, feats: [f32], t: u64) -> Vec<f32> {
+pub fn Campp.embed(c: Campp, feats: [f32], t: u64) -> Vec<f32> needs { dam.q8.Kern } {
     let sums: Vec<f64> = []
-    let st = c.stats(feats, t, mut sums)
-    let e = c.dense.apply(st, 1)
+    let kc = dam.q8.wasm()
+    let st = if kc { c.stats_k(feats, t, mut sums) } else { c.stats(feats, t, mut sums) }
+    let e = if kc { lin_k(c.dense, st, 1, 0) } else { c.dense.apply(st, 1) }
     for i in 0..DIM {
         e[i] = (e[i] - c.dmean[i]) * c.dscale[i]
     }
@@ -443,8 +453,137 @@ pub fn Campp.embed(c: Campp, feats: [f32], t: u64) -> Vec<f32> {
 }
 
 /// Checksums of the FCM output, the TDNN output and the pooled stats (tests against the reference interpreter).
-pub fn Campp.stage_sums(c: Campp, feats: [f32], t: u64) -> Vec<f64> {
+pub fn Campp.stage_sums(c: Campp, feats: [f32], t: u64) -> Vec<f64> needs { dam.q8.Kern } {
     let sums: Vec<f64> = []
-    let _ = c.stats(feats, t, mut sums)
+    let _ = if dam.q8.wasm() { c.stats_k(feats, t, mut sums) } else { c.stats(feats, t, mut sums) }
     sums
+}
+
+// ------------------------------------------------------------------------------------------------ wasm arithmetic
+
+/// m rows through a layer in C; act 1: ReLU at the end.
+priv fn lin_k(l: dam.linear.Linear, x: [f32], m: u64, act: i32) -> Vec<f32> needs { dam.q8.Kern } {
+    let out: Vec<f32> = Vec.filled(m * l.n, 0.0f32)
+    dam.q8.Kern.linear(x, m, l.k, l.w, l.n, l.bias, act, mut out)
+    out
+}
+
+/// `conv2d` in C, + res (none: empty) and ReLU (act 1) at the end of each output.
+priv fn conv2d_k(cv: Conv, x: [f32], f: u64, t: u64, sf: u64, taps: u64, res: [f32], act: i32) -> (Vec<f32>, u64) needs { dam.q8.Kern } {
+    let fo = (f - 1) / sf + 1
+    let out: Vec<f32> = Vec.filled(fo * t * cv.cout, 0.0f32)
+    dam.q8.Kern.conv2d(x, f, t, cv.cin, sf, taps, cv.lin.w, cv.cout, cv.lin.bias, res, act, mut out)
+    (out, fo)
+}
+
+/// `conv1d` in C; act 1: ReLU at the end.
+priv fn conv1d_k(cv: Conv, x: [f32], t: u64, taps: u64, d: u64, pad: u64, st: u64, act: i32) -> (Vec<f32>, u64) needs { dam.q8.Kern } {
+    let to = (t + 2 * pad - d * (taps - 1) - 1) / st + 1
+    let out: Vec<f32> = Vec.filled(to * cv.cout, 0.0f32)
+    dam.q8.Kern.conv1d(x, t, cv.cin, taps, d, pad, st, cv.lin.w, cv.cout, cv.lin.bias, act, mut out)
+    (out, to)
+}
+
+/// `res_block` in C: relu(convB(relu(convA(x))) + shortcut(x)).
+priv fn res_block_k(a: Conv, b: Conv, sc: Option<view Conv>, x: [f32], f: u64, t: u64, sf: u64) -> (Vec<f32>, u64) needs { dam.q8.Kern } {
+    let (h, fo) = conv2d_k(a, x, f, t, sf, 9, [], 1)
+    if sc is .Some(s) {
+        let (r, _) = conv2d_k(s, x, f, t, sf, 1, [], 0)
+        return conv2d_k(b, h, fo, t, 1, 9, r, 1)
+    }
+    conv2d_k(b, h, fo, t, 1, 9, x, 1)
+}
+
+/// `fcm` in C.
+priv fn Campp.fcm_k(c: Campp, feats: [f32], t: u64) -> Vec<f32> needs { dam.q8.Kern } {
+    let x: Vec<f32> = Vec.filled(80 * t, 0.0f32)
+    for tt in 0..t {
+        for f in 0..80 {
+            x[f * t + tt] = feats[tt * 80 + f]
+        }
+    }
+    let (h, f1) = conv2d_k(c.conv1, x, 80, t, 1, 9, [], 1)
+    let (h1, f2) = res_block_k(c.l10a, c.l10b, .Some(c.l10s), h, f1, t, 2)
+    let (h2, f3) = res_block_k(c.l11a, c.l11b, .None, h1, f2, t, 1)
+    let (h3, f4) = res_block_k(c.l20a, c.l20b, .Some(c.l20s), h2, f3, t, 2)
+    let (h4, f5) = res_block_k(c.l21a, c.l21b, .None, h3, f4, t, 1)
+    let (h5, f6) = conv2d_k(c.conv2, h4, f5, t, 2, 9, [], 1)
+    let out: Vec<f32> = Vec.filled(t * 32 * f6, 0.0f32)
+    for f in 0..f6 {
+        for tt in 0..t {
+            for ch in 0..32 {
+                out[tt * 32 * f6 + ch * f6 + f] = h5[(f * t + tt) * 32 + ch]
+            }
+        }
+    }
+    out
+}
+
+/// `cam_layer` in C (the context means and the mask's sigmoid stay here).
+priv fn cam_layer_k(l: CamLayer, mut blk: [f32], stride: u64, cin: u64, t: u64) needs { dam.q8.Kern } {
+    let xin: Vec<f32> = Vec.filled(t * cin, 0.0f32)
+    dam.q8.Kern.bn_relu(blk, t, stride, cin, l.bn.s, l.bn.b, mut xin)
+    let h = lin_k(l.lin1, xin, t, 1)
+    let (y, _) = conv1d_k(l.local, h, t, 3, l.dil, l.dil, 1, 0)
+    let nb = BOTTLENECK
+    let g: Vec<f64> = Vec.filled(nb, 0.0)
+    for tt in 0..t {
+        for ch in 0..nb {
+            g[ch] = g[ch] + h[tt * nb + ch].to_f64()
+        }
+    }
+    let nseg = (t + SEG - 1) / SEG
+    let ctx: Vec<f32> = Vec.filled(nseg * nb, 0.0f32)
+    for sg in 0..nseg {
+        let a = sg * SEG
+        let e = std.num.min(a + SEG, t)
+        let s: Vec<f64> = Vec.filled(nb, 0.0)
+        for tt in a..e {
+            for ch in 0..nb {
+                s[ch] = s[ch] + h[tt * nb + ch].to_f64()
+            }
+        }
+        for ch in 0..nb {
+            ctx[sg * nb + ch] = (g[ch] / t.to_f64() + s[ch] / (e - a).to_f64()).to_f32()
+        }
+    }
+    let z = lin_k(l.m1, ctx, nseg, 1)
+    let m = lin_k(l.m2, z, nseg, 0)
+    for i in 0..m.len() {
+        m[i] = dam.num.sigmoid(m[i])
+    }
+    for tt in 0..t {
+        let sg = tt / SEG
+        for j in 0..GROWTH {
+            blk[tt * stride + cin + j] = y[tt * GROWTH + j] * m[sg * GROWTH + j]
+        }
+    }
+}
+
+/// `stats` in C.
+priv fn Campp.stats_k(c: Campp, feats: [f32], t: u64, mut sums: Vec<f64>) -> Vec<f32> needs { dam.q8.Kern } {
+    let fc = c.fcm_k(feats, t)
+    sums.push(total(fc))
+    let (x, tp) = conv1d_k(c.tdnn, fc, t, 5, 1, 2, 2, 1)
+    sums.push(total(x))
+    let cur = x
+    for bi in 0..3 {
+        let c0 = BLOCK_IN[bi]
+        let cfull = c0 + GROWTH * BLOCK_LAYERS[bi]
+        let blk: Vec<f32> = Vec.filled(tp * cfull, 0.0f32)
+        for tt in 0..tp {
+            for ch in 0..c0 {
+                blk[tt * cfull + ch] = cur[tt * c0 + ch]
+            }
+        }
+        let layers = c.blocks.get_view(bi) ?? return []
+        for l in 0..layers.len() {
+            cam_layer_k(layers[l], mut blk, cfull, c0 + GROWTH * l, tp)
+        }
+        let tr = c.transits.get_view(bi) ?? return []
+        let xin: Vec<f32> = Vec.filled(tp * cfull, 0.0f32)
+        dam.q8.Kern.bn_relu(blk, tp, cfull, cfull, tr.bn.s, tr.bn.b, mut xin)
+        cur = lin_k(tr.lin, xin, tp, if bi == 2 { 1 } else { 0 })
+    }
+    pooled(cur, tp, mut sums)
 }

@@ -14,6 +14,14 @@ page (`init`, `model`, `start`, `audio`, `stop`, `file`) and answers with the sa
 `events`, `stopped`, `progress`, `filedone`, `error`). The threaded build uses TinyASR's `helper.js` for its helper
 threads. Only C kernels (`src/cpu/web.c`) run on helpers; Blood code runs on the worker's own thread.
 
+Speaker labels: the worker takes `spkmodel {buf}` (the CAM++ model as tinydam's 16-bit file,
+`models/campplus-16k-common-advanced.campp16`; only the file with the SHA-256 in `src/speakers/diar.blood` is
+accepted) and then `speakers: "auto"` (or a count 1..12) in `file` and `start`. A file's words are followed by a
+`speakers` event (a speaker per word, and the turns); in a live session each commit has a provisional `speaker`, and
+the finish events end with a `speakers` event giving the final label of every committed word. This is what
+`tinydam transcribe --speakers` and `tinydam live --speakers` compute with `TINYDAM_KERNEL=wasm` (CAM++ then runs in
+the C kernels of `src/cpu/spk.h`, a multiply and then an add per step, the same on any number of threads).
+
 The threaded build links with `web/wasm-ld-mt.sh` (needs `wasm-ld` from LLVM 23, e.g. Homebrew's `lld`).
 
 ## Checks in Node
@@ -28,5 +36,10 @@ node web/node/harness.mjs --worker web/tinydam-worker.js --wasm web/dist/tinydam
   --mode both --out /tmp/out testdata/web/majed.wav:ar-Gulf
 node web/node/cmp.mjs GOLD.json /tmp/out/majed.json [--live]
 ```
+
+With `--spk-model models/campplus-16k-common-advanced.campp16 --speakers auto` the harness also records the labels;
+`web/node/cmp-spk.mjs` compares them with native tinydam's (`file` against `transcribe --speakers auto --format tsv`,
+`live` against `live --speakers auto --events`, `turns` against `diarize`, all with `TINYDAM_KERNEL=wasm`), and
+`cmp-spk.mjs agree` gives the share of speech time two runs label alike.
 
 Live mode holds the page clock at 0 unless `--real-clock`, so live results do not depend on the machine's speed.

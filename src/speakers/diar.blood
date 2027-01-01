@@ -133,7 +133,7 @@ pub fn padded(audio: [f32], w: Span) -> Vec<f32> {
 }
 
 /// The unit-length embeddings of the windows (n x 192), in batches on the task pool.
-pub fn Speakers.embed(s: Speakers, audio: [f32], wins: [Span]) -> Vec<f32> needs { dam.num.Libm, std.tasks.Tasks } {
+pub fn Speakers.embed(s: Speakers, audio: [f32], wins: [Span]) -> Vec<f32> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let d = dam.speakers.campp.DIM
     let out: Vec<f32> = Vec.with_capacity(wins.len() * d)
     let b0: u64 = 0
@@ -226,12 +226,12 @@ pub fn smooth(ts: [Turn]) -> Vec<Turn> {
 }
 
 /// Speaker turns of `audio` from its speech segments (sample ranges, time order), smoothed.
-pub fn Speakers.diarize(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options) -> Vec<Turn> needs { dam.num.Libm, std.tasks.Tasks } {
+pub fn Speakers.diarize(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options) -> Vec<Turn> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     s.diarize_with(audio, segs, o, true)
 }
 
 /// `diarize`, with the smoothing on or off.
-pub fn Speakers.diarize_with(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options, smoothing: bool) -> Vec<Turn> needs { dam.num.Libm, std.tasks.Tasks } {
+pub fn Speakers.diarize_with(s: Speakers, audio: [f32], segs: [Span], o: dam.speakers.cluster.Options, smoothing: bool) -> Vec<Turn> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let wins = windows(join(segs))
     if wins.is_empty() {
         return []

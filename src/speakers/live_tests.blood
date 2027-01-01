@@ -43,7 +43,7 @@ test "live: a window under 1 s never starts a speaker" {
 
 @timeout(ms: 600000)
 test "live: a two-speaker splice, sentence by sentence, ends where file mode does" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         provide { dam.num.Libm } {
             provide { std.tasks.PoolTasks } {
                 let a = dam.speakers.gold.read_f32("research/diar/gold/clip-uae.pcm.f32")

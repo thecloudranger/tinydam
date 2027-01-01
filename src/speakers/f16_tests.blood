@@ -36,7 +36,7 @@ test "the 16-bit file reads back what was written" {
 
 @timeout(ms: 600000)
 test "the 16-bit model against the f32 one on real windows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         let mb = std.sys.Fs.read("models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx") catch {
             std.sys.IoError { .. } => return,
         }

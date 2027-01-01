@@ -2,11 +2,14 @@
 // tinydam's web/tinydam-worker.js) through its page protocol on WAV files, with no browser.
 //
 //   node web/node/harness.mjs --worker W.js --wasm E.wasm [--mt E-mt.wasm --threads N] [--helper helper.js]
-//        --model ar.tzf --vad silero_vad.onnx [--mode file|live|both] [--real-clock] [--out DIR] FILE.wav:LANG ...
+//        --model ar.tzf --vad silero_vad.onnx [--mode file|live|both] [--real-clock] [--out DIR]
+//        [--spk-model M.campp16 --speakers auto|N] FILE.wav:LANG ...
 //
 // file: one `file` message (5 s pushes inside the worker), the words of every commit. live: `start`, the audio in
 // 640-sample chunks (the page's AudioWorklet sends 640 to 680), `stop`; every event. The decoding clock is held at 0
 // (the same live schedule on every machine) unless --real-clock. Writes DIR/NAME.json per file and prints a line each.
+// With --speakers (tinydam's worker only): file_labels (a speaker per file word), live_prov (each live word's
+// provisional speaker) and live_labels (the final ones).
 import { Worker } from "node:worker_threads";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +32,8 @@ for (let i = 0; i < args.length; i++) {
   else if (a === "--out") opt.out = args[++i];
   else if (a === "--real-clock") opt.realClock = true;
   else if (a === "--repeat") opt.repeat = +args[++i];
+  else if (a === "--spk-model") opt.spkModel = args[++i];
+  else if (a === "--speakers") opt.speakers = args[++i];
   else inputs.push(a);
 }
 if (!opt.worker || !opt.wasm || !opt.model || !opt.vad || inputs.length === 0) {
@@ -82,6 +87,10 @@ eng.send({ type: "init", wasm, vad, para: null, mt, threads: opt.threads, helper
 const ready = await eng.wait("ready");
 eng.send({ type: "model", file: "ar.tzf", buf: model });
 await eng.wait("loaded");
+if (opt.speakers) {
+  eng.send({ type: "spkmodel", buf: fs.readFileSync(opt.spkModel) });
+  await eng.wait("spkloaded");
+}
 const loadMs = performance.now() - t0;
 console.error(`ready: ${ready.threads} thread(s), model loaded in ${loadMs.toFixed(0)} ms`);
 
@@ -95,18 +104,22 @@ for (const inp of inputs) {
   if (opt.mode === "file" || opt.mode === "both") {
     eng.events = [];
     t0 = performance.now();
-    eng.send({ type: "file", file: "ar.tzf", x, lang });
-    await eng.wait("filedone");
+    eng.send({ type: "file", file: "ar.tzf", x, lang, speakers: opt.speakers });
+    const done = await eng.wait("filedone");
     const ms = performance.now() - t0;
     const words = [];
-    for (const e of eng.events) for (const ev of e.ev) if (ev.type === "commit") words.push(...wordsOf(ev.words));
+    for (const e of eng.events) for (const ev of e.ev) {
+      if (ev.type === "commit") words.push(...wordsOf(ev.words));
+      if (ev.type === "speakers") { res.file_labels = ev.labels; res.file_turns = ev.turns; }
+    }
     res.file_ms = ms;
     res.file_words = words;
+    if (opt.speakers) res.spk_ms = done.spk_ms;
   }
   if (opt.mode === "live" || opt.mode === "both") {
     eng.events = [];
     t0 = performance.now();
-    eng.send({ type: "start", file: "ar.tzf", lang });
+    eng.send({ type: "start", file: "ar.tzf", lang, speakers: opt.speakers });
     const C = 640;
     for (let o = 0; o < x.length; o += C) eng.send({ type: "audio", x: x.slice(o, Math.min(o + C, x.length)) });
     eng.send({ type: "stop" });
@@ -114,7 +127,12 @@ for (const inp of inputs) {
     const ms = performance.now() - t0;
     const log = [], words = [];
     for (const e of eng.events) for (const ev of e.ev) {
-      if (ev.type === "commit") { log.push({ type: "commit", words: wordsOf(ev.words) }); words.push(...wordsOf(ev.words)); }
+      if (ev.type === "commit") {
+        log.push({ type: "commit", words: wordsOf(ev.words) });
+        words.push(...wordsOf(ev.words));
+        if (opt.speakers) (res.live_prov ||= []).push(...ev.words.map(() => ev.speaker || 0));
+      }
+      else if (ev.type === "speakers") res.live_labels = ev.labels;
       else if (ev.type === "partial") log.push({ type: "partial", open: wordsOf(ev.open), tail: wordsOf(ev.tail) });
     }
     res.live_ms = ms;
@@ -125,6 +143,7 @@ for (const inp of inputs) {
   res.memory_bytes = (await eng.wait("__mem")).bytes;
   const line = [res.file];
   if (res.file_words) line.push(`file ${res.file_words.length} words ${(res.file_ms / 1000).toFixed(2)} s (rtf ${(res.file_ms / 1000 / secs).toFixed(3)})`);
+  if (res.file_labels) line.push(`speakers ${new Set(res.file_labels).size} in ${((res.spk_ms || 0) / 1000).toFixed(2)} s`);
   if (res.live_words) line.push(`live ${res.live_words.length} words ${(res.live_ms / 1000).toFixed(2)} s`);
   line.push(`mem ${(res.memory_bytes / 1048576).toFixed(0)} MiB`);
   console.log(line.join("  "));

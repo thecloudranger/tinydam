@@ -46,7 +46,7 @@ priv fn max_abs(a: [f32], b: [f32]) -> f32 {
 
 @timeout(ms: 600000)
 test "campp loads every tensor with its shape" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         let .Some(m) = model() else {
             return
         }
@@ -56,7 +56,7 @@ test "campp loads every tensor with its shape" {
 
 @timeout(ms: 600000)
 test "campp stage sums match the reader's interpreter (T = 20)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         let .Some(m) = model() else {
             return
         }
@@ -70,7 +70,7 @@ test "campp stage sums match the reader's interpreter (T = 20)" {
 
 @timeout(ms: 600000)
 test "campp matches onnxruntime on synthetic input (T = 20 and T = 210)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         let .Some(m) = model() else {
             return
         }
@@ -91,7 +91,7 @@ test "campp matches onnxruntime on synthetic input (T = 20 and T = 210)" {
 
 @timeout(ms: 600000)
 test "campp matches onnxruntime on real windows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         let .Some(m) = model() else {
             return
         }
@@ -122,7 +122,7 @@ test "campp matches onnxruntime on real windows" {
 
 @timeout(ms: 600000)
 test "fbank and campp end to end against onnxruntime" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, dam.q8.Kern } {
         provide { dam.num.Libm } {
             let .Some(m) = model() else {
                 return

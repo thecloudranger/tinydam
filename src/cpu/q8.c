@@ -27,6 +27,7 @@
 #include <time.h>
 
 #include "rlibm.h"
+#include "spk.h"
 #include "wnum.h"
 
 static void need(int ok) {
@@ -723,6 +724,48 @@ void dam_q8_panel_q8(const float *x, size_t nx, uint64_t k, const float *w, size
         vst1q_f32(tmp + 12, vfmaq_f32(i3, a3, s3));
         memcpy(out + r * n + j0, tmp, cols * sizeof(float));
     }
+}
+
+// ------------------------------------------------------------------------------------------------ speaker stage
+
+// CAM++'s products, convolutions and BatchNorm + ReLU under the wasm arithmetic (src/cpu/spk.h), on one thread.
+static void spk_need_gemm(uint64_t rows, uint64_t k, size_t nw, uint64_t n, size_t nb, size_t nr, size_t nout, int32_t act) {
+    need(nw >= ((n + 15) / 16) * k * 16 && (nb == 0 || nb >= n) && (nr == 0 || nr >= rows * n) && nout >= rows * n &&
+         (act == 0 || act == 1) && kernel_path() == 2);
+}
+
+void dam_q8_linear(const float *x, size_t nx, uint64_t m, uint64_t k, const float *w, size_t nw, uint64_t n,
+                   const float *bias, size_t nb, int32_t act, float *out, size_t nout) {
+    need(nx >= m * k);
+    spk_need_gemm(m, k, nw, n, nb, 0, nout, act);
+    s_rows g = {0, x, k, k, 1, 0, 0, 0, 0, 0, 0};
+    s_gemm_part(&g, w, n, bias, nb, NULL, act, out, 0, m, 0, (n + 15) / 16);
+}
+
+void dam_q8_conv2d(const float *x, size_t nx, uint64_t f, uint64_t t, uint64_t c, uint64_t sf, uint64_t taps,
+                   const float *w, size_t nw, uint64_t n, const float *bias, size_t nb, const float *res, size_t nr,
+                   int32_t act, float *out, size_t nout) {
+    need((taps == 9 || taps == 1) && sf >= 1 && f >= 1 && c <= 1024 && nx >= f * t * c);
+    uint64_t rows = ((f - 1) / sf + 1) * t;
+    spk_need_gemm(rows, taps * c, nw, n, nb, nr, nout, act);
+    s_rows g = {1, x, taps * c, c, taps, f, t, sf, 0, 0, 0};
+    s_gemm_part(&g, w, n, bias, nb, nr ? res : NULL, act, out, 0, rows, 0, (n + 15) / 16);
+}
+
+void dam_q8_conv1d(const float *x, size_t nx, uint64_t t, uint64_t c, uint64_t taps, uint64_t d, uint64_t pad,
+                   uint64_t st, const float *w, size_t nw, uint64_t n, const float *bias, size_t nb, int32_t act,
+                   float *out, size_t nout) {
+    need(st >= 1 && taps >= 1 && c <= 1024 && t + 2 * pad > d * (taps - 1) && nx >= t * c);
+    uint64_t rows = (t + 2 * pad - d * (taps - 1) - 1) / st + 1;
+    spk_need_gemm(rows, taps * c, nw, n, nb, 0, nout, act);
+    s_rows g = {2, x, taps * c, c, taps, 0, t, 0, d, pad, st};
+    s_gemm_part(&g, w, n, bias, nb, NULL, act, out, 0, rows, 0, (n + 15) / 16);
+}
+
+void dam_q8_bn_relu(const float *x, size_t nx, uint64_t rows, uint64_t stride, uint64_t c, const float *s, size_t ns,
+                    const float *b, size_t nb, float *out, size_t nout) {
+    need(c <= stride && (rows == 0 || nx >= (rows - 1) * stride + c) && ns >= c && nb >= c && nout >= rows * c);
+    s_bn_relu(x, stride, c, s, b, out, 0, rows);
 }
 
 // ------------------------------------------------------------------------------------------------ libm

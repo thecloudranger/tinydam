@@ -3,6 +3,12 @@
 /// last call. The JSON has TinyASR's shapes (its C API's event and word arrays; times with 2 decimals), so the page
 /// treats both engines alike. Every call returns a byte count and leaves the JSON in the engine; `dam_web_read`
 /// copies it out.
+///
+/// Speaker labels (dam.speakers, the CAM++ model loaded with `dam_web_speakers_load`): a file's words get their
+/// speakers from `dam_web_file_speakers` once all its words are out; a live session with `dam_web_session_speakers`
+/// on gives each commit a provisional `speaker`, and its finish ends with a `speakers` event holding the final
+/// label of every committed word. Both compute what native tinydam computes with TINYDAM_KERNEL=wasm (`transcribe
+/// --speakers`, `live --speakers`), smoothing on.
 namespace dam.web
 
 pub struct FileRun {
@@ -14,6 +20,10 @@ pub struct FileRun {
     /// frames the cutting has reached
     at: u64
     done: bool
+    /// samples handed in (x is padded to whole VAD frames)
+    n0: u64
+    /// the words given out so far
+    words: Vec<dam.file.Word>
 }
 
 pub struct Engine {
@@ -24,6 +34,12 @@ pub struct Engine {
     /// a recording being handed in (dam_web_file_begin / dam_web_file_push)
     pcm: Vec<f32>
     out: Vec<u8>
+    /// the speaker stage, once loaded
+    sp: Vec<dam.speakers.Speakers>
+    /// the live session's speaker labels (none when off), its audio so far and its committed words
+    lv: Vec<dam.speakers.live.Live>
+    saudio: Vec<f32>
+    swords: Vec<dam.file.Word>
 }
 
 // ------------------------------------------------------------------------------------------------ JSON
@@ -94,10 +110,17 @@ priv fn put_words(mut o: Vec<u8>, ws: [dam.file.Word]) {
 
 /// Live events as TinyASR's `events_json`: commits (final words) and partials (open, tail).
 priv fn events_json(evs: [dam.live.Event]) -> Vec<u8> {
+    events_json_spk(evs, [], [], false)
+}
+
+/// The same, each commit with its speaker (`spk`: one per event, 0 for none), and after them, when `fin`, a
+/// `speakers` event with the final labels.
+priv fn events_json_spk(evs: [dam.live.Event], spk: [u64], labels: [u64], fin: bool) -> Vec<u8> {
     let o: Vec<u8> = []
     o.push(91u8)
     let first = true
-    for e in evs {
+    for i in 0..evs.len() {
+        let e = evs[i]
         if e.commit && e.open.is_empty() {
             continue
         }
@@ -108,6 +131,9 @@ priv fn events_json(evs: [dam.live.Event]) -> Vec<u8> {
         if e.commit {
             put_str(mut o, "{\"type\":\"commit\",\"words\":")
             put_words(mut o, e.open)
+            if i < spk.len() && spk[i] > 0 {
+                put_str(mut o, ",\"speaker\":${spk[i]}")
+            }
         } else {
             put_str(mut o, "{\"type\":\"partial\",\"open\":")
             put_words(mut o, e.open)
@@ -116,8 +142,73 @@ priv fn events_json(evs: [dam.live.Event]) -> Vec<u8> {
         }
         o.push(125u8)
     }
+    if fin {
+        if !first {
+            o.push(44u8)
+        }
+        put_str(mut o, "{\"type\":\"speakers\",\"labels\":")
+        put_labels(mut o, labels)
+        o.push(125u8)
+    }
     o.push(93u8)
     o
+}
+
+priv fn put_labels(mut o: Vec<u8>, labels: [u64]) {
+    o.push(91u8)
+    for i in 0..labels.len() {
+        if i > 0 {
+            o.push(44u8)
+        }
+        put_str(mut o, "${labels[i]}")
+    }
+    o.push(93u8)
+}
+
+/// `--speakers`: auto (0) or a count 1..12; anything else none.
+priv fn speaker_opts(n: i32) -> Option<dam.speakers.cluster.Options> {
+    if n < 0 || n.to_u64() > dam.speakers.cluster.MAX_SPEAKERS {
+        return .None
+    }
+    .Some(dam.speakers.cluster.Options { speakers: n.to_u64(), max_speakers: dam.speakers.cluster.MAX_SPEAKERS })
+}
+
+/// Word spans in ms, as `tinydam transcribe --speakers` takes them.
+priv fn word_spans(ws: [dam.file.Word]) -> Vec<dam.speakers.Span> {
+    let spans: Vec<dam.speakers.Span> = []
+    for w in ws {
+        let a = std.num.max(std.f64.round(w.start.to_f64() * 1000.0).to_i64(), 0).to_u64()
+        let b = std.num.max(std.f64.round(w.end.to_f64() * 1000.0).to_i64(), 0).to_u64()
+        spans.push(dam.speakers.Span { a, b: std.num.max(a, b) })
+    }
+    spans
+}
+
+/// The provisional speaker of each commit in evs (0 for the others), the session's audio and words taken in, as
+/// `tinydam live --speakers` labels frozen sentences.
+priv fn label_commits(mut e: Engine, evs: [dam.live.Event]) -> Vec<u64> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    let out: Vec<u64> = Vec.filled(evs.len(), 0)
+    if e.lv.is_empty() {
+        return out
+    }
+    let .Some(sp) = e.sp.get_view(0) else {
+        return out
+    }
+    for i in 0..evs.len() {
+        let ev = evs[i]
+        if !ev.commit || ev.open.is_empty() {
+            continue
+        }
+        let a = ev.open[0].start.to_f64()
+        let b = ev.open[ev.open.len() - 1].end.to_f64()
+        let sa = std.num.max(std.f64.round(a * 16000.0).to_i64(), 0).to_u64()
+        let sb = std.num.max(std.f64.round(b * 16000.0).to_i64(), 0).to_u64()
+        out[i] = e.lv[0].add(sp, e.saudio, dam.speakers.Span { a: sa, b: sb })
+        for w in ev.open {
+            e.swords.push(w.clone())
+        }
+    }
+    out
 }
 
 /// A message into a caller's buffer, NUL-terminated (cut to fit).
@@ -151,7 +242,7 @@ priv fn load_engine(move bytes: Vec<u8>, vad: [u8], mut err: [u8]) -> u64 needs 
             return 0
         }
     }
-    let e = Engine { model: m, vad: v, sess: [], file: [], pcm: [], out: [] }
+    let e = Engine { model: m, vad: v, sess: [], file: [], pcm: [], out: [], sp: [], lv: [], saudio: [], swords: [] }
     match std.hot.try_box_new(move e) {
         .Ok(h) => h,
         .Err(_) => {
@@ -234,6 +325,9 @@ pub fn web_session_new(h: u64, lang: [u8], beam: u32, sim: u32, mut err: [u8]) -
             if ok == 1 {
                 e.model.beam = std.num.max(beam.to_u64(), 1)
                 e.sess.clear()
+                e.lv.clear()
+                e.saudio = []
+                e.swords = []
                 e.sess.push(dam.live.new(e.model, k, false, sim != 0, true))
             }
         }
@@ -253,8 +347,14 @@ pub fn web_session_push(h: u64, pcm: [f32]) -> u32 {
             if e.sess.is_empty() {
                 e.out = events_json([])
             } else {
+                if !e.lv.is_empty() {
+                    for v in pcm {
+                        e.saudio.push(v)
+                    }
+                }
                 let evs = e.sess[0].push(e.model, e.vad, pcm)
-                e.out = events_json(evs)
+                let spk = label_commits(mut e, evs)
+                e.out = events_json_spk(evs, spk, [], false)
             }
         }
     }
@@ -275,11 +375,22 @@ pub fn web_session_finish(h: u64) -> u32 {
                 e.out = events_json([])
             } else {
                 let evs = e.sess[0].finish(e.model, e.vad)
-                e.out = events_json(evs)
+                let spk = label_commits(mut e, evs)
+                if e.lv.is_empty() {
+                    e.out = events_json(evs)
+                } else {
+                    // final labels: every window clustered again, the words relabelled
+                    let ts = e.lv[0].finish(true)
+                    let labels = dam.speakers.label_words(ts, word_spans(e.swords))
+                    e.out = events_json_spk(evs, spk, labels, true)
+                }
                 for s in move e.sess {
                     s.close()
                 }
                 e.sess = []
+                e.lv.clear()
+                e.saudio = []
+                e.swords = []
             }
         }
     }
@@ -331,12 +442,13 @@ pub fn web_file_new(h: u64, lang: [u8], beam: u32, mut err: [u8]) -> i32 {
                 e.model.beam = std.num.max(beam.to_u64(), 1)
                 // whole 40 ms frames, the last one zero-padded (file.rs `finish`; Vad.flags pads the same way)
                 let x = std.mem.take(mut e.pcm)
+                let n0 = x.len()
                 while x.len() % dam.file.FR != 0 {
                     x.push(0.0f32)
                 }
                 let vf = e.vad.flags(x, e.model.vad_on, e.model.vad_off)
                 e.file.clear()
-                e.file.push(FileRun { lang: k, li: e.model.langs[k].clone(), x, vf, st: dam.file.State.new(), at: 0, done: false })
+                e.file.push(FileRun { lang: k, li: e.model.langs[k].clone(), x, vf, st: dam.file.State.new(), at: 0, done: false, n0, words: [] })
             }
         }
     }
@@ -355,7 +467,7 @@ pub fn web_file_next(h: u64) -> u32 {
         provide { std.tasks.PoolTasks } {
             if !e.file.is_empty() {
                 let f = e.file.pop() catch {
-                    std.NotFound { .. } => FileRun { lang: 0, li: e.model.langs[0].clone(), x: [], vf: [], st: dam.file.State.new(), at: 0, done: true }
+                    std.NotFound { .. } => FileRun { lang: 0, li: e.model.langs[0].clone(), x: [], vf: [], st: dam.file.State.new(), at: 0, done: true, n0: 0, words: [] }
                 }
                 {
                     if !f.done {
@@ -366,6 +478,9 @@ pub fn web_file_next(h: u64) -> u32 {
                             f.at = p.b
                             e.out = []
                             put_words(mut e.out, ws)
+                            for w in ws {
+                                f.words.push(w.clone())
+                            }
                             n = e.out.len().to_u32()
                         } else {
                             f.done = true
@@ -399,4 +514,95 @@ pub fn web_file_free(h: u64) {
     let _ = std.hot.try_with_box_mut(h, { mut e: Engine =>
         e.file.clear()
     })
+}
+
+// ------------------------------------------------------------------------------------------------ speakers
+
+/// The CAM++ model (a handle from `dam_web_bytes_new`, used up): tinydam's 16-bit file (`tinydam campp16`) or the
+/// ONNX file, accepted only with the SHA-256 tinydam was checked against. 1, or 0 with the reason in err.
+@export("dam_web_speakers_load")
+pub fn web_speakers_load(h: u64, bytes: u64, mut err: [u8]) -> i32 {
+    let .Some(b) = std.hot.try_box_into_inner<Vec<u8>>(bytes) else {
+        put_err(mut err, "no speaker model bytes")
+        return 0
+    }
+    let sum = dam.speakers.sha256.hex(b)
+    if sum != dam.speakers.MODEL16_SHA256 && sum != dam.speakers.MODEL_SHA256 {
+        put_err(mut err, "not the CAM++ model tinydam was checked against (SHA-256 $sum)")
+        return 0
+    }
+    let sv: Vec<dam.speakers.Speakers> = []
+    provide { dam.num.Libm } {
+        let s = dam.speakers.load(b) catch {
+            dam.onnx.BadOnnx { what } => {
+                put_err(mut err, "speaker model: $what")
+                return 0
+            }
+        }
+        sv.push(s)
+    }
+    let ok = std.hot.try_with_box_mut(h, { mut e: Engine =>
+        e.sp = std.mem.take(mut sv)
+        1i32
+    }) ?? 0
+    if ok == 0 {
+        put_err(mut err, "no such engine")
+    }
+    ok
+}
+
+/// Speaker labels for the live session just started: `n` 0 finds the count, 1..12 is the count, -1 is off. 1, or
+/// 0 (no speaker model, no session, or a bad count).
+@export("dam_web_session_speakers")
+pub fn web_session_speakers(h: u64, n: i32) -> i32 {
+    std.hot.try_with_box_mut(h, { mut e: Engine =>
+        e.lv.clear()
+        e.saudio = []
+        e.swords = []
+        if n < 0 {
+            return 1i32
+        }
+        let .Some(o) = speaker_opts(n) else {
+            return 0i32
+        }
+        if e.sp.is_empty() || e.sess.is_empty() {
+            return 0i32
+        }
+        e.lv.push(dam.speakers.live.Live.new(o))
+        1i32
+    }) ?? 0
+}
+
+/// The speakers of the file's words (after `dam_web_file_next` has given them all): `n` 0 finds the count, 1..12
+/// is the count. The byte count of JSON {labels: one speaker (1..) per word, turns: [start, end, speaker] in
+/// samples}, or 0.
+@export("dam_web_file_speakers")
+pub fn web_file_speakers(h: u64, n: i32) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        return 0
+    }
+    let r: u32 = 0
+    if speaker_opts(n) is .Some(o) {
+        if e.sp.get_view(0) is .Some(sp) {
+            if e.file.get_view(0) is .Some(f) {
+                provide { dam.q8.Kern, dam.num.Libm } {
+                    provide { std.tasks.PoolTasks } {
+                        let ts = sp.diarize(f.x, dam.speakers.segments(f.vf, dam.file.FR, f.n0), o)
+                        let labels = dam.speakers.label_words(ts, word_spans(f.words))
+                        e.out = []
+                        put_str(mut e.out, "{\"labels\":")
+                        put_labels(mut e.out, labels)
+                        put_str(mut e.out, ",\"turns\":[")
+                        for i in 0..ts.len() {
+                            put_str(mut e.out, "${if i > 0 { "," } else { "" }}[${ts[i].a},${ts[i].b},${ts[i].speaker}]")
+                        }
+                        put_str(mut e.out, "]}")
+                        r = e.out.len().to_u32()
+                    }
+                }
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(h, move e)
+    r
 }

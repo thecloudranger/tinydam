@@ -207,7 +207,7 @@ priv fn f2(x: f64) -> str {
 
 /// What `live` says about one push's events; latencies (s) of the commits: audio heard after the last word, and
 /// wall time after it was heard (real-time pace).
-priv fn show_events(evs: [dam.live.Event], o: LiveOpts, heard: f64, wall: f64, mut lat: Vec<f64>, mut wlat: Vec<f64>, mut sk: LiveSpk, audio: [f32]) needs { std.sys.Stdio, dam.num.Libm, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn show_events(evs: [dam.live.Event], o: LiveOpts, heard: f64, wall: f64, mut lat: Vec<f64>, mut wlat: Vec<f64>, mut sk: LiveSpk, audio: [f32]) needs { std.sys.Stdio, dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } fails { std.sys.IoError } {
     for e0 in evs {
         // printed at the end of the push (as TinyASR's harness does); latency from the frame it happened at
         let e = e0.clone()

@@ -80,7 +80,7 @@ pub fn Live.assign(mut lv: Live, e: [f32]) -> u64 {
 
 /// The provisional speaker of a finished sentence (samples `seg` of `audio`, which starts at sample 0 of the
 /// session); a sentence too short for a window keeps the last sentence's speaker (0 before any).
-pub fn Live.add(mut lv: Live, s: dam.speakers.Speakers, audio: [f32], seg: dam.speakers.Span) -> u64 needs { dam.num.Libm, std.tasks.Tasks } {
+pub fn Live.add(mut lv: Live, s: dam.speakers.Speakers, audio: [f32], seg: dam.speakers.Span) -> u64 needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let b = std.num.min(seg.b, audio.len())
     if b <= seg.a {
         return lv.last

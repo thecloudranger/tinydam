@@ -29,6 +29,13 @@ pub shareable extern service Kern {
     fn values(v: [f32], stride: u64, col0: u64, tk: u64, dh: u64, mut w: [u8], mut s: [f32]) = "dam_q8_values"
     fn swoosh16(mut x: [f32], from: u64, n: u64, a: f32, b: f32, shift: f32, c: f32) = "dam_q8_swoosh"
     fn softmax_exp16(mut x: [f32], from: u64, n: u64, max: f32) -> f32 = "dam_q8_softmax_exp"
+    /// the speaker stage under the wasm arithmetic (src/cpu/spk.h): CAM++'s products of m rows with a dam.linear panel
+    /// matrix, its convolutions read in place (the same chains as im2col then the product), and BatchNorm + ReLU;
+    /// act 1: ReLU at the end, res (none: empty) added before it
+    fn linear(x: [f32], m: u64, k: u64, w: [f32], n: u64, bias: [f32], act: i32, mut out: [f32]) = "dam_q8_linear"
+    fn conv2d(x: [f32], f: u64, t: u64, c: u64, sf: u64, taps: u64, w: [f32], n: u64, bias: [f32], res: [f32], act: i32, mut out: [f32]) = "dam_q8_conv2d"
+    fn conv1d(x: [f32], t: u64, c: u64, taps: u64, d: u64, pad: u64, st: u64, w: [f32], n: u64, bias: [f32], act: i32, mut out: [f32]) = "dam_q8_conv1d"
+    fn bn_relu(x: [f32], rows: u64, stride: u64, c: u64, s: [f32], b: [f32], mut out: [f32]) = "dam_q8_bn_relu"
 }
 
 /// Whether the kernels compute as TinyASR's WebAssembly build does (TINYDAM_KERNEL=wasm, and the WebAssembly

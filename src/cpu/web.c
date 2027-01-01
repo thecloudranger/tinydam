@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "rlibm.h"
+#include "spk.h"
 #include "wnum.h"
 
 static void need(int ok) {
@@ -613,6 +614,157 @@ void dam_q8_panel_q8(const float *x, size_t nx, uint64_t k, const float *w, size
         wasm_v128_store(t + 12, wasm_f32x4_add(wasm_v128_load(init + 12), wasm_f32x4_mul(a3, wasm_v128_load(s + j0 + 12))));
         __builtin_memcpy(out + r * n + j0, t, cols * sizeof(float));
     }
+}
+
+// --------------------------------------------------------------------------------------------- speaker stage
+
+// CAM++'s products, convolutions and BatchNorm + ReLU (src/cpu/spk.h): 4 rows x one 16-wide panel at a time, each
+// row read in place (a convolution's im2col row tap by tap), from the bias, acc = x * w + acc (a product, then a
+// sum); in the threaded build split into blocks of rows and groups of panels, every output computed whole in one
+// part.
+typedef struct {
+    s_rows g;
+    const float *w, *bias, *res;
+    float *out;
+    uint64_t n, nb, np, rb, pg, ng, rows;
+    int act;
+} gemm_spk;
+
+static inline void spk_store(const gemm_spk *j, uint64_t r, uint64_t j0, uint64_t cols, v128_t a0, v128_t a1,
+                             v128_t a2, v128_t a3) {
+    float t[16];
+    wasm_v128_store(t, a0);
+    wasm_v128_store(t + 4, a1);
+    wasm_v128_store(t + 8, a2);
+    wasm_v128_store(t + 12, a3);
+    float *dst = j->out + r * j->n + j0;
+    for (uint64_t c = 0; c < cols; c++) {
+        dst[c] = s_end(t[c], j->res, r * j->n + j0 + c, j->act);
+    }
+}
+
+#define SPK_STEP(a, xv)                                  \
+    a##0 = wasm_f32x4_add(wasm_f32x4_mul(xv, w0), a##0); \
+    a##1 = wasm_f32x4_add(wasm_f32x4_mul(xv, w1), a##1); \
+    a##2 = wasm_f32x4_add(wasm_f32x4_mul(xv, w2), a##2); \
+    a##3 = wasm_f32x4_add(wasm_f32x4_mul(xv, w3), a##3);
+
+static void spk_part(const gemm_spk *j, uint64_t r0, uint64_t r1, uint64_t jp0, uint64_t jp1) {
+    const s_rows *g = &j->g;
+    const uint64_t c = g->c, taps = g->taps;
+    for (uint64_t jp = jp0; jp < jp1; jp++) {
+        float init[16];
+        s_init(j->bias, j->nb, j->n, jp, init);
+        const v128_t i0 = wasm_v128_load(init), i1 = wasm_v128_load(init + 4), i2 = wasm_v128_load(init + 8),
+                     i3 = wasm_v128_load(init + 12);
+        const float *pw = j->w + jp * g->k * 16;
+        const uint64_t j0 = jp * 16, cols = j->n - j0 < 16 ? j->n - j0 : 16;
+        uint64_t r = r0;
+        for (; r + 4 <= r1; r += 4) {
+            v128_t a0 = i0, a1 = i1, a2 = i2, a3 = i3, b0 = i0, b1 = i1, b2 = i2, b3 = i3;
+            v128_t c0 = i0, c1 = i1, c2 = i2, c3 = i3, d0 = i0, d1 = i1, d2 = i2, d3 = i3;
+            for (uint64_t p = 0; p < taps; p++) {
+                const float *xa = s_src(g, r, p), *xb = s_src(g, r + 1, p), *xc = s_src(g, r + 2, p),
+                            *xd = s_src(g, r + 3, p);
+                const float *o = pw + p * c * 16;
+                for (uint64_t ci = 0; ci < c; ci++, o += 16) {
+                    const v128_t w0 = wasm_v128_load(o), w1 = wasm_v128_load(o + 4), w2 = wasm_v128_load(o + 8),
+                                 w3 = wasm_v128_load(o + 12);
+                    const v128_t va = wasm_v128_load32_splat(xa + ci), vb = wasm_v128_load32_splat(xb + ci),
+                                 vc = wasm_v128_load32_splat(xc + ci), vd = wasm_v128_load32_splat(xd + ci);
+                    SPK_STEP(a, va)
+                    SPK_STEP(b, vb)
+                    SPK_STEP(c, vc)
+                    SPK_STEP(d, vd)
+                }
+            }
+            spk_store(j, r, j0, cols, a0, a1, a2, a3);
+            spk_store(j, r + 1, j0, cols, b0, b1, b2, b3);
+            spk_store(j, r + 2, j0, cols, c0, c1, c2, c3);
+            spk_store(j, r + 3, j0, cols, d0, d1, d2, d3);
+        }
+        for (; r < r1; r++) {
+            v128_t a0 = i0, a1 = i1, a2 = i2, a3 = i3;
+            for (uint64_t p = 0; p < taps; p++) {
+                const float *xa = s_src(g, r, p);
+                const float *o = pw + p * c * 16;
+                for (uint64_t ci = 0; ci < c; ci++, o += 16) {
+                    const v128_t w0 = wasm_v128_load(o), w1 = wasm_v128_load(o + 4), w2 = wasm_v128_load(o + 8),
+                                 w3 = wasm_v128_load(o + 12);
+                    const v128_t va = wasm_v128_load32_splat(xa + ci);
+                    SPK_STEP(a, va)
+                }
+            }
+            spk_store(j, r, j0, cols, a0, a1, a2, a3);
+        }
+    }
+}
+
+// part i: row block i / ng, panel group i % ng
+static void spk_task(void *ctx, int32_t i) {
+    const gemm_spk *j = ctx;
+    uint64_t b = (uint64_t)i / j->ng, g = (uint64_t)i % j->ng;
+    uint64_t r0 = b * j->rb, r1 = r0 + j->rb < j->rows ? r0 + j->rb : j->rows;
+    uint64_t p0 = g * j->pg, p1 = p0 + j->pg < j->np ? p0 + j->pg : j->np;
+    if (r0 < r1 && p0 < p1) {
+        spk_part(j, r0, r1, p0, p1);
+    }
+}
+
+static void spk_run(const s_rows *g, uint64_t rows, const float *w, size_t nw, uint64_t n, const float *bias, size_t nb,
+                    const float *res, size_t nr, int32_t act, float *out, size_t nout) {
+    uint64_t np = (n + 15) / 16;
+    need(nw >= np * g->k * 16 && (nb == 0 || nb >= n) && (nr == 0 || nr >= rows * n) && nout >= rows * n &&
+         (act == 0 || act == 1));
+    gemm_spk j = {*g, w, bias, nr ? res : NULL, out, n, nb, np, rows, np, 1, rows, act};
+    if (rows == 0) {
+        return;
+    }
+    if (!par(rows * g->k * n, 1u << 19)) {
+        spk_part(&j, 0, rows, 0, np);
+        return;
+    }
+    // about `parts` pieces: blocks of a multiple of 4 rows, and with few blocks groups of panels too
+    uint64_t T = (uint64_t)parts();
+    uint64_t rb = ((rows + T - 1) / T + 3) / 4 * 4;
+    uint64_t nrb = (rows + rb - 1) / rb;
+    uint64_t ng = nrb >= T ? 1 : (T + nrb - 1) / nrb;
+    if (ng > np) {
+        ng = np;
+    }
+    uint64_t pg = (np + ng - 1) / ng;
+    ng = (np + pg - 1) / pg;
+    j.rb = rb, j.pg = pg, j.ng = ng;
+    PARALLEL(nrb * ng, spk_task, &j);
+}
+
+void dam_q8_linear(const float *x, size_t nx, uint64_t m, uint64_t k, const float *w, size_t nw, uint64_t n,
+                   const float *bias, size_t nb, int32_t act, float *out, size_t nout) {
+    need(nx >= m * k);
+    s_rows g = {0, x, k, k, 1, 0, 0, 0, 0, 0, 0};
+    spk_run(&g, m, w, nw, n, bias, nb, NULL, 0, act, out, nout);
+}
+
+void dam_q8_conv2d(const float *x, size_t nx, uint64_t f, uint64_t t, uint64_t c, uint64_t sf, uint64_t taps,
+                   const float *w, size_t nw, uint64_t n, const float *bias, size_t nb, const float *res, size_t nr,
+                   int32_t act, float *out, size_t nout) {
+    need((taps == 9 || taps == 1) && sf >= 1 && f >= 1 && c <= 1024 && nx >= f * t * c);
+    s_rows g = {1, x, taps * c, c, taps, f, t, sf, 0, 0, 0};
+    spk_run(&g, ((f - 1) / sf + 1) * t, w, nw, n, bias, nb, res, nr, act, out, nout);
+}
+
+void dam_q8_conv1d(const float *x, size_t nx, uint64_t t, uint64_t c, uint64_t taps, uint64_t d, uint64_t pad,
+                   uint64_t st, const float *w, size_t nw, uint64_t n, const float *bias, size_t nb, int32_t act,
+                   float *out, size_t nout) {
+    need(st >= 1 && taps >= 1 && c <= 1024 && t + 2 * pad > d * (taps - 1) && nx >= t * c);
+    s_rows g = {2, x, taps * c, c, taps, 0, t, 0, d, pad, st};
+    spk_run(&g, (t + 2 * pad - d * (taps - 1) - 1) / st + 1, w, nw, n, bias, nb, NULL, 0, act, out, nout);
+}
+
+void dam_q8_bn_relu(const float *x, size_t nx, uint64_t rows, uint64_t stride, uint64_t c, const float *s, size_t ns,
+                    const float *b, size_t nb, float *out, size_t nout) {
+    need(c <= stride && (rows == 0 || nx >= (rows - 1) * stride + c) && ns >= c && nb >= c && nout >= rows * c);
+    s_bn_relu(x, stride, c, s, b, out, 0, rows);
 }
 
 // --------------------------------------------------------------------------------------------- libm
