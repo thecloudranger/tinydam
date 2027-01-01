@@ -340,3 +340,409 @@ pub fn Decoder.greedy_stream(dc: Decoder, mut st: State, enc: [f32], t: u64, lan
 pub fn Decoder.sizes(dc: Decoder, lang: u64) -> str {
     "joiner ${dc.j_enc.n}, output rows ${dc.j_out[lang].n}, lstm ${dc.hidden}, decoder ${dc.dec_dim}, context ${dc.context}"
 }
+
+// ------------------------------------------------------------------------------------------------- beam search
+
+/// One hypothesis of the TDT beam search (model.rs `Hyp`): decoder state, total log-probability, tokens; `pending`:
+/// the last token is not in the state yet (it is stepped in only if the hypothesis survives the pruning).
+priv struct Hyp {
+    st: State
+    logp: f32
+    toks: Vec<Token>
+    pending: bool
+}
+
+priv fn Hyp.duplicate(h: Hyp) -> Hyp {
+    let st = State { ctx: h.st.ctx.clone(), out: h.st.out.clone(), h: h.st.h.clone(), c: h.st.c.clone(), lang: h.st.lang, run: h.st.run, skip: h.st.skip }
+    Hyp { st, logp: h.logp, toks: h.toks.clone(), pending: h.pending }
+}
+
+/// The key that orders f32 values as Rust's `total_cmp` does.
+priv fn tkey(x: f32) -> u32 {
+    let b = x.to_bits()
+    if (b >> 31) == 1 { ~b } else { b | 0x8000_0000 }
+}
+
+/// a.total_cmp(b).is_gt()
+priv fn total_gt(a: f32, b: f32) -> bool {
+    tkey(a) > tkey(b)
+}
+
+priv fn fmax(a: f32, b: f32) -> f32 {
+    if b > a { b } else { a }
+}
+
+/// log-softmax of v[from..from + n] (model.rs `lsm_into`: kernels.rs `log_sum_exp`, the exponentials summed in order).
+priv fn log_softmax(v: [f32], from: u64, n: u64) -> Vec<f32> needs { dam.num.Libm } {
+    let m = std.f32.MIN
+    for j in from..from + n {
+        m = fmax(m, v[j])
+    }
+    let s = 0.0f32
+    for j in from..from + n {
+        s = s + dam.num.exp(v[j] - m)
+    }
+    let lse = m + dam.num.Libm.logf(s)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for j in from..from + n {
+        out.push(v[j] - lse)
+    }
+    out
+}
+
+priv fn same_text(a: Hyp, b: Hyp) -> bool {
+    if a.toks.len() != b.toks.len() {
+        return false
+    }
+    for i in 0..a.toks.len() {
+        if a.toks[i].id != b.toks[i].id {
+            return false
+        }
+    }
+    true
+}
+
+/// Add `hy` to `list`, log-adding its probability into a hypothesis with the same text (model.rs `push`).
+priv fn merge(mut list: Vec<Hyp>, move hy: Hyp) needs { dam.num.Libm } {
+    for o in 0..list.len() {
+        if same_text(list[o], hy) {
+            let a = fmax(list[o].logp, hy.logp)
+            let b = if hy.logp < list[o].logp { hy.logp } else { list[o].logp }
+            list[o].logp = a + dam.num.Libm.logf(1.0f32 + dam.num.exp(b - a))
+            return
+        }
+    }
+    list.push(move hy)
+}
+
+priv fn index_of(v: [u64], x: u64) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// LSTM input products (W_ih x + b) by token for one search (model.rs `IhCache`: the newest 64).
+priv struct IhCache {
+    ids: Vec<u64>
+    rows: Vec<Vec<f32>>
+}
+
+const IH_MAX: u64 = 64
+
+priv fn IhCache.find(c: IhCache, id: u64) -> Option<u64> {
+    for i in 0..c.ids.len() {
+        if c.ids[i] == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn IhCache.put(mut c: IhCache, id: u64, row: [f32]) {
+    if c.ids.len() == IH_MAX {
+        let ids: Vec<u64> = []
+        let rows: Vec<Vec<f32>> = []
+        for i in 1..c.ids.len() {
+            ids.push(c.ids[i])
+            rows.push(c.rows[i].clone())
+        }
+        c.ids = ids
+        c.rows = rows
+    }
+    c.ids.push(id)
+    c.rows.push(row.to_vec())
+}
+
+/// `advance` of the hypotheses `which` of `hs` as one batch (model.rs `advance_batch`): the LSTM's recurrent product,
+/// its projection and the joiner's decoder projection over all of them at once; the input product once per new token.
+priv fn advance_batch(dc: Decoder, mut hs: Vec<Hyp>, which: [u64], mut ihc: IhCache) needs { dam.q8.Kern, std.tasks.Tasks } {
+    let n = which.len()
+    if n == 0 {
+        return
+    }
+    let d = dc.dec_dim
+    let hn = dc.hidden
+    let ids: Vec<u64> = []
+    let ys: Vec<f32> = Vec.with_capacity(n * d)
+    for w in which {
+        let id = hs[w].toks[hs[w].toks.len() - 1].id
+        ids.push(id)
+        hs[w].st.ctx.push(id)
+        for v in decoder_y(dc, hs[w].st.ctx) {
+            ys.push(v)
+        }
+    }
+    let hp: Vec<f32> = Vec.with_capacity(n * hn)
+    for w in which {
+        for v in hs[w].st.h {
+            hp.push(v)
+        }
+    }
+    let new: Vec<u64> = []
+    for id in ids {
+        if ihc.find(id).is_none() && !new.contains(id) {
+            new.push(id)
+        }
+    }
+    let gi: Vec<f32> = []
+    if !new.is_empty() {
+        let x: Vec<f32> = Vec.with_capacity(new.len() * d)
+        for id in new {
+            for v in emb_row(dc, id) {
+                x.push(v)
+            }
+        }
+        gi = dc.ih.run(x, new.len())
+    }
+    let g: Vec<f32> = Vec.with_capacity(n * 4 * hn)
+    for id in ids {
+        let at = index_of(new, id)
+        if at is .Some(j) {
+            for v in gi[j * 4 * hn..(j + 1) * 4 * hn] {
+                g.push(v)
+            }
+        } else {
+            let .Some(ci) = ihc.find(id) else {
+                continue
+            }
+            for v in ihc.rows[ci] {
+                g.push(v)
+            }
+        }
+    }
+    for j in 0..new.len() {
+        ihc.put(new[j], gi[j * 4 * hn..(j + 1) * 4 * hn])
+    }
+    let r = dc.hh.run(hp, n)
+    for j in 0..n * 4 * hn {
+        g[j] = g[j] + r[j]
+    }
+    for b in 0..n {
+        let w = which[b]
+        let o = b * 4 * hn
+        for j in 0..hn {
+            let ig = dam.num.sigmoid(g[o + j])
+            let fg = dam.num.sigmoid(g[o + hn + j])
+            let gg = dam.num.tanh(g[o + 2 * hn + j])
+            let og = dam.num.sigmoid(g[o + 3 * hn + j])
+            hs[w].st.c[j] = fg * hs[w].st.c[j] + ig * gg
+            hs[w].st.h[j] = og * dam.num.tanh(hs[w].st.c[j])
+        }
+    }
+    let hh: Vec<f32> = Vec.with_capacity(n * hn)
+    for w in which {
+        for v in hs[w].st.h {
+            hh.push(v)
+        }
+    }
+    let p = dc.proj.run(hh, n)
+    for j in 0..n * d {
+        ys[j] = ys[j] + dc.gate * p[j]
+    }
+    for b in 0..n {
+        let lg = hs[which[b]].st.lang
+        if lg < dc.lang_dec.len() {
+            let v = dc.lang_dec[lg]
+            for j in 0..d {
+                ys[b * d + j] = ys[b * d + j] + v[j]
+            }
+        }
+    }
+    let o = dc.j_dec.run(ys, n)
+    let jd = o.len() / n
+    for b in 0..n {
+        hs[which[b]].st.out = o[b * jd..(b + 1) * jd].to_vec()
+    }
+}
+
+/// TDT beam search of width `beam` over `t` frames of the joiner's encoder projection `ep` (model.rs `beam_tdt`,
+/// without context biasing): per frame, rounds of at most TDT_MAX_SYM zero-duration tokens; each round keeps the
+/// `beam` best hypotheses, steps the pending ones through the decoder as one batch, runs the joiner over all of them
+/// as one batch, and extends each by its best `beam` (token, duration) pairs. Equal texts are merged.
+pub fn Decoder.beam_ep(dc: Decoder, ep: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
+    if t == 0 {
+        return []
+    }
+    let jd = dc.j_enc.n
+    let out = dc.j_out[lang]
+    let ids = dc.j_ids[lang]
+    let buckets: Vec<Vec<Hyp>> = []
+    for _ in 0..t {
+        buckets.push([])
+    }
+    let done: Vec<Hyp> = []
+    let ihc = IhCache { ids: [], rows: [] }
+    buckets[0].push(Hyp { st: dc.start(lang), logp: 0.0f32, toks: [], pending: false })
+    for i in 0..t {
+        let cur = std.mem.take(mut buckets[i])
+        for _round in 0..TDT_MAX_SYM + 1 {
+            if cur.is_empty() {
+                break
+            }
+            let keep = std.num.min(beam, cur.len())
+            for j in 0..keep {
+                let best = j
+                for m in j + 1..cur.len() {
+                    if total_gt(cur[m].logp, cur[best].logp) {
+                        best = m
+                    }
+                }
+                cur.swap(j, best)
+            }
+            cur.truncate(keep)
+            let pend: Vec<u64> = []
+            for j in 0..cur.len() {
+                if cur[j].pending {
+                    pend.push(j)
+                    cur[j].pending = false
+                }
+            }
+            advance_batch(dc, mut cur, pend, mut ihc)
+            let nh = cur.len()
+            let hrows: Vec<f32> = Vec.filled(nh * jd, 0.0f32)
+            for j in 0..nh {
+                for c in 0..jd {
+                    hrows[j * jd + c] = dam.num.tanh(ep[i * jd + c] + cur[j].st.out[c])
+                }
+            }
+            let lgall = out.run(hrows, nh)
+            let ldall = dc.dur.run(hrows, nh)
+            let vn = lgall.len() / nh
+            let dn = ldall.len() / nh
+            let stay: Vec<Hyp> = []
+            for hi in 0..nh {
+                let lt = log_softmax(lgall, hi * vn, vn)
+                let ld = log_softmax(ldall, hi * dn, dn)
+                let kk = std.num.min(beam, lt.len())
+                // this hypothesis' best `beam` tokens, then its best `beam` (token, duration) pairs
+                let tv: Vec<f32> = []
+                let tk: Vec<u64> = []
+                for idx in 0..lt.len() {
+                    let val = lt[idx]
+                    if tv.len() < kk || val > tv[tv.len() - 1] {
+                        let pos = tv.len()
+                        for q in 0..tv.len() {
+                            if val > tv[q] {
+                                pos = q
+                                break
+                            }
+                        }
+                        tv.push(val)
+                        tk.push(idx)
+                        let q = tv.len() - 1
+                        while q > pos {
+                            tv[q] = tv[q - 1]
+                            tk[q] = tk[q - 1]
+                            q -= 1
+                        }
+                        tv[pos] = val
+                        tk[pos] = idx
+                        if tv.len() > kk {
+                            tv.truncate(kk)
+                            tk.truncate(kk)
+                        }
+                    }
+                }
+                let cs: Vec<f32> = []
+                let ck: Vec<u64> = []
+                let cd: Vec<u64> = []
+                for ti in 0..tv.len() {
+                    let k = tk[ti]
+                    for dd in 0..ld.len() {
+                        if ids[k] == 0 && dd == 0 {
+                            continue
+                        }
+                        let score = cur[hi].logp + tv[ti] + ld[dd]
+                        if cs.len() < beam || total_gt(score, cs[cs.len() - 1]) {
+                            let pos = cs.len()
+                            for q in 0..cs.len() {
+                                if total_gt(score, cs[q]) {
+                                    pos = q
+                                    break
+                                }
+                            }
+                            cs.push(score)
+                            ck.push(k)
+                            cd.push(dd)
+                            let q = cs.len() - 1
+                            while q > pos {
+                                cs[q] = cs[q - 1]
+                                ck[q] = ck[q - 1]
+                                cd[q] = cd[q - 1]
+                                q -= 1
+                            }
+                            cs[pos] = score
+                            ck[pos] = k
+                            cd[pos] = dd
+                            if cs.len() > beam {
+                                cs.truncate(beam)
+                                ck.truncate(beam)
+                                cd.truncate(beam)
+                            }
+                        }
+                    }
+                }
+                for q in 0..cs.len() {
+                    let id = ids[ck[q]]
+                    let dd = cd[q]
+                    let nx = cur[hi].duplicate()
+                    nx.logp = cs[q]
+                    if id != 0 {
+                        nx.toks.push(Token { id, frame: i })
+                        nx.pending = true
+                    }
+                    if dd == 0 {
+                        merge(mut stay, move nx)
+                    } else if i + dd >= t {
+                        merge(mut done, move nx)
+                    } else {
+                        merge(mut buckets[i + dd], move nx)
+                    }
+                }
+            }
+            cur = stay
+        }
+        // still on this frame after TDT_MAX_SYM zero-duration rounds: forced on by one frame
+        for hy in move cur {
+            if hy.pending {
+                let id = if hy.toks.is_empty() { 0 } else { hy.toks[hy.toks.len() - 1].id }
+                advance(dc, mut hy.st, id)
+                hy.pending = false
+            }
+            if i + 1 >= t {
+                merge(mut done, move hy)
+            } else {
+                merge(mut buckets[i + 1], move hy)
+            }
+        }
+    }
+    // the best (the last of equals, as Rust's max_by)
+    if done.is_empty() {
+        return []
+    }
+    let b: u64 = 0
+    for j in 1..done.len() {
+        if !total_gt(done[b].logp, done[j].logp) {
+            b = j
+        }
+    }
+    done[b].toks.clone()
+}
+
+/// TDT decoding of the encoder output (t x encoder dim): beam search for `beam` > 1, else greedy.
+pub fn Decoder.search(dc: Decoder, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { dam.q8.Kern, dam.num.Libm, std.tasks.Tasks } {
+    let ep = dc.j_enc.run(enc, t)
+    if beam > 1 { dc.beam_ep(ep, t, lang, beam) } else { dc.greedy_ep(ep, t, lang) }
+}
+
+test "total_gt orders as Rust's total_cmp" {
+    assert total_gt(1.0f32, -1.0f32)
+    assert total_gt(0.0f32, -0.0f32)
+    assert !total_gt(-0.0f32, 0.0f32)
+    assert total_gt(-1.0f32, -2.0f32)
+    assert !total_gt(-3.5f32, -3.5f32)
+    assert total_gt(std.f32.MIN, -std.f32.INFINITY)
+}

@@ -23,6 +23,8 @@ pub struct Model {
     vad_on: f32
     vad_off: f32
     /// streaming: chunk (frames at 50 Hz) and left context (model.rs `chunk`, `left`)
+    /// beam width of the full-context decoding (1: greedy; streaming is always greedy)
+    beam: u64
     chunk: u64
     left: u64
     /// the GPU's kernels, looked up once (with the GPU encoder)
@@ -106,7 +108,7 @@ pub fn load_with(move bytes: Vec<u8>, cpu: bool, gpu: bool, q8: bool) -> Model n
     let (vad_on, vad_off) = vad_thresholds(z)?
     let left = z.setting("left_context", 0, 1024)?
     let chunk = z.setting("chunk", 1, 512)?
-    Model { cpu: ce, gpu: ge, decoder, cdec, q8: q, pieces: z.pieces.clone(), langs, vad_on, vad_off, chunk, left, ks }
+    Model { cpu: ce, gpu: ge, decoder, cdec, q8: q, pieces: z.pieces.clone(), langs, vad_on, vad_off, beam: 1, chunk, left, ks }
 }
 
 /// The place of language `code` among the model's (exact code, any case, `_` or `-`; or a plain language whose
@@ -138,7 +140,7 @@ pub fn features(x: [f32]) -> (Vec<f32>, u64) needs { dam.num.Libm } {
     (fb.frames(x, t), t)
 }
 
-/// Tokens of one piece of audio on the CPU (model.rs `Model::full` with beam 1): none for under 16 feature frames.
+/// Tokens of one piece of audio on the CPU (model.rs `Model::full`, beam `m.beam`): none for under 16 feature frames.
 pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
     let (feats, t) = features(x)
     if t < 16 {
@@ -149,9 +151,14 @@ pub fn Model.piece_tokens(m: Model, x: [f32], lang: u64) -> Vec<dam.decoder.Toke
     }
     let (out, te) = m.cpu[0].encode(feats, t, lang)
     if m.cdec.get_view(0) is .Some(d) {
-        return d.greedy(out, te, lang)
+        return d.search(out, te, lang, m.beam)
     }
-    m.decoder.greedy(out, te, lang)
+    m.decoder.search(out, te, lang, m.beam)
+}
+
+/// Decoding of a piece's joiner encoder projection (t x joiner dim) with the f32 decoder: beam search or greedy.
+pub fn Model.decode_ep(m: Model, ep: [f32], t: u64, lang: u64) -> Vec<dam.decoder.Token> needs { dam.num.Libm, dam.q8.Kern, std.tasks.Tasks } {
+    if m.beam > 1 { m.decoder.beam_ep(ep, t, lang, m.beam) } else { m.decoder.greedy_ep(ep, t, lang) }
 }
 
 /// The text from each piece's tokens: words joined with spaces, a capital after a sentence end, quotes paired per
@@ -439,7 +446,7 @@ priv fn Model.gpu_tokens(m: Model, mut r: dam.gencoder.Run, x: [f32], lang: u64,
     r.done(fb)
     r.trim_pe()
     let s3 = std.perf.now_ns()
-    let toks = m.decoder.greedy_ep(epv, te, lang)
+    let toks = m.decode_ep(epv, te, lang)
     let s4 = std.perf.now_ns()
     tm.fbank += s1 - s0
     tm.encode_wait += s2 - s1
@@ -513,7 +520,7 @@ priv fn Model.gpu_chains(m: Model, a: u64, b: u64, first: u64, vf: [bool], x: [f
             }
             let s1 = std.perf.now_ns()
             let jd = m.gpu[0].joiner_dim()
-            let toks = std.tasks.par_map(other, { c => dc.greedy_ep(chains[c].epv, chains[c].epv.len() / jd, lang) })
+            let toks = std.tasks.par_map(other, { c => m.decode_ep(chains[c].epv, chains[c].epv.len() / jd, lang) })
             tm.decode += std.perf.now_ns() - s1
             for q in 0..other.len() {
                 let c = other[q]
@@ -531,7 +538,7 @@ priv fn Model.gpu_chains(m: Model, a: u64, b: u64, first: u64, vf: [bool], x: [f
                 let s3 = std.perf.now_ns()
                 for c in mine {
                     if chains[c].busy {
-                        let tk = dc.greedy_ep(chains[c].epv, chains[c].epv.len() / jd, lang)
+                        let tk = m.decode_ep(chains[c].epv, chains[c].epv.len() / jd, lang)
                         keys.push(state_key(chains[c].open0, chains[c].ctx))
                         memo.insert(state_key(chains[c].open0, chains[c].ctx), dam.file.remap(tk, chains[c].map))
                         done.push(c)

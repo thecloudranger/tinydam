@@ -424,6 +424,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let lang = ""
     let cpu = false
     let cpu_lanes: u64 = 0
+    let beam: u64 = 1
     let f32_path = false
     let fixed = false
     let vad_model = ""
@@ -475,6 +476,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         } else if args[i] == "--f32" {
             f32_path = true
             i += 1
+        } else if args[i] == "--beam" && i + 1 < args.len() {
+            beam = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            if beam == 0 || beam > 16 {
+                std.sys.Stdio.eprintln("tinydam: --beam takes 1..16")
+                return 2
+            }
+            i += 2
         } else if args[i] == "--cpu-lanes" && i + 1 < args.len() {
             cpu_lanes = std.num.parse_u64(args[i + 1]) catch {
                 std.Malformed { .. } => 0,
@@ -632,6 +643,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         }
     }
     let model = loaded
+    model.beam = beam
     let k = model.lang(lang) catch {
         dam.asr.BadLang { what } => {
             std.sys.Stdio.eprintln("tinydam: $what")
