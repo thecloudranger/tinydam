@@ -308,7 +308,7 @@ tinydam campp16 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx camp
 
 ## Limits
 
-- Runs only on macOS with Apple silicon.
+- Runs on macOS with Apple silicon, and on arm64 Android phones on the CPU (built from source). The Android program has no microphone: `live` takes `--wav`, or an app feeds it through the library.
 - Reads only WAV: 16 kHz, mono, 16-bit.
 - Tested with the Arabic and the English model. TinyASR publishes 38 language models. Ten more use the same kind of encoder and will likely work, but are untested. The rest use a newer encoder that tinydam does not read yet.
 - English words inside Arabic sentences come out in Arabic letters, and `--mix` cannot split a sentence between the two languages.
