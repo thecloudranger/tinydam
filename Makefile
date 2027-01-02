@@ -32,3 +32,23 @@ android:
 	@test -n "$(NDK_CLANG)" || { echo "android: no NDK clang; set ANDROID_NDK_HOME"; exit 1; }
 	mkdir -p build/android
 	ANDROID_NDK_HOME=$(ANDROID_NDK_HOME) BLOOD_CC=$(NDK_CLANG) $(BLOOD) build dam.main --target android-arm64 -o build/android/tinydam
+
+# ---- Android library (android/build.sh; outputs in android/build/, not in git) ----
+# android-host: the engine as a macOS cdylib, the JNI bridge and the Kotlin wrapper, then, with HOST_WAV set, the
+# Mac JVM test (HOST_EXPECTED: `bin/tinydam transcribe --cpu` output to match).
+# android-lib: libtinydam.so + libtinydam_jni.so for arm64-v8a (NDK, API 28, 16 KB pages) and android/build/tinydam.aar.
+# android-apk: the demo app, android/build/tinydam-demo.apk, signed with ~/.android/debug.keystore (made if missing).
+.PHONY: android-host android-lib android-apk
+HOST_WAV ?=
+HOST_EXPECTED ?=
+
+android-host:
+	sh android/build.sh host
+	@if [ -n "$(HOST_WAV)" ]; then sh android/build.sh host-test $(HOST_WAV) $(HOST_EXPECTED); fi
+
+android-lib:
+	sh android/build.sh android
+	sh android/build.sh aar
+
+android-apk: android-lib
+	sh android/build.sh apk
