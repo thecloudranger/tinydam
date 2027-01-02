@@ -3,6 +3,8 @@
 namespace dam.gpu
 
 pub shareable extern service Metal {
+    /// 1: this build has the Metal bridge; 0: the stand-in without a GPU (Android, src/metal/none.c)
+    fn present() -> i32 = "dam_mtl_present"
     fn open(profile: i32) -> i32 = "dam_mtl_open"
     fn kernel(name: [u8]) -> i32 = "dam_mtl_kernel"
     fn buffer(bytes: u64) -> u64 = "dam_mtl_buffer"
@@ -16,6 +18,11 @@ pub shareable extern service Metal {
     fn wait() -> f64 = "dam_mtl_wait"
     fn gpu_time() -> f64 = "dam_mtl_gpu_time"
     fn report() = "dam_mtl_report"
+}
+
+/// Whether `--cpu` is the default: builds without a GPU (Android) always run on the CPU.
+pub fn cpu_by_default() -> bool needs { Metal } {
+    Metal.present() == 0
 }
 
 /// A GPU buffer of f32 values.

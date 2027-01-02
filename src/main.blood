@@ -1,4 +1,5 @@
-/// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given.
+/// tinydam: Arabic speech to text. The encoder runs on the Mac's GPU (Metal) unless `--cpu` is given; the Android
+/// build (`make android`) has no GPU and no microphone, so it always runs on the CPU and `live` needs `--wav`.
 ///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH]
 ///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
 ///                      [--mix MODEL2.tzf:LANG2 [--mix-bias B]]
@@ -335,7 +336,12 @@ priv fn live(model_path: str, lang: str, vad_model: str, o: LiveOpts) -> u8 need
     // time (ns) printing the events
     let txt_ns: u64 = 0
     if o.wav.is_empty() {
-        if dam.mic.start() != 0 {
+        let r = dam.mic.start()
+        if r < 0 {
+            std.sys.Stdio.eprintln("tinydam: this build has no microphone; use --wav FILE.wav")
+            return 1
+        }
+        if r != 0 {
             std.sys.Stdio.eprintln("tinydam: the microphone did not start (System Settings > Privacy & Security > Microphone)")
             return 1
         }
@@ -457,7 +463,8 @@ priv fn ms(ns: u64) -> u64 {
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, dam.num.Libm, dam.gpu.Metal, dam.mic.Mic, dam.q8.Kern, std.tasks.Tasks } fails { std.sys.IoError } {
     let pos: Vec<str> = []
     let lang = ""
-    let cpu = false
+    // builds without a GPU (Android) run on the CPU as if `--cpu` were given
+    let cpu = dam.gpu.cpu_by_default()
     let cpu_lanes: u64 = 0
     let beam: u64 = 0
     let f32_path = false

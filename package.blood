@@ -6,7 +6,7 @@ Package {
     ffi: Ffi {
         symbols: ["dam_libm_*", "dam_mtl_*", "dam_mic_*", "dam_q8_*", "dam_web_*"]
         common: Link {
-            c_sources: ["src/cpu/web.c"]
+            c_sources: ["src/cpu/web.c", "src/cpu/android.c", "src/metal/none.c", "src/audio/none.c"]
             c_flags: ["-std=c23", "-Wall", "-Wextra", "-Werror", "-Wno-c23-extensions"]
         }
         macos: Link {

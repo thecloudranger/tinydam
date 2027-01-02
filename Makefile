@@ -1,6 +1,6 @@
 BLOOD ?= .toolchain/blood-0.0.26/blood
 
-.PHONY: build test test-live check clean
+.PHONY: build test test-live check clean android
 
 build:
 	mkdir -p bin
@@ -21,4 +21,14 @@ check:
 	$(BLOOD) lint
 
 clean:
-	rm -rf bin
+	rm -rf bin build
+
+# Android arm64 command-line program (CPU only, no microphone: `live --wav`), linked by the NDK's clang at API 28.
+# ANDROID_NDK_HOME, else the newest NDK under ~/Library/Android/sdk/ndk.
+ANDROID_NDK_HOME ?= $(lastword $(sort $(wildcard $(HOME)/Library/Android/sdk/ndk/*)))
+NDK_CLANG = $(firstword $(wildcard $(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/*/bin/clang))
+
+android:
+	@test -n "$(NDK_CLANG)" || { echo "android: no NDK clang; set ANDROID_NDK_HOME"; exit 1; }
+	mkdir -p build/android
+	ANDROID_NDK_HOME=$(ANDROID_NDK_HOME) BLOOD_CC=$(NDK_CLANG) $(BLOOD) build dam.main --target android-arm64 -o build/android/tinydam

@@ -43,6 +43,11 @@ static int nshapes;
 static uint32_t cur_shape[3];
 static int cur_is_gemm;
 
+// 1: this build has the Metal bridge (the Android stand-in, none.c, returns 0)
+int32_t dam_mtl_present(void) {
+    return 1;
+}
+
 // 0: ready; 1: no Metal device; 2: the kernels did not compile
 int32_t dam_mtl_open(int32_t prof) {
     @autoreleasepool {

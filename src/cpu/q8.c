@@ -23,7 +23,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
+#else
+#include <sys/auxv.h>
+#endif
 #include <time.h>
 
 #include "rlibm.h"
@@ -36,6 +40,7 @@ static void need(int ok) {
     }
 }
 
+#if defined(__APPLE__)
 static int has_feature(const char *name) {
     int v = 0;
     size_t n = sizeof v;
@@ -46,6 +51,13 @@ static int has_feature(const char *name) {
 int32_t dam_q8_caps(void) {
     return (has_feature("hw.optional.arm.FEAT_DotProd") ? 1 : 0) | (has_feature("hw.optional.arm.FEAT_I8MM") ? 2 : 0);
 }
+#else
+// Linux and Android: the kernel's hardware capability bits (HWCAP_ASIMDDP, HWCAP2_I8MM)
+int32_t dam_q8_caps(void) {
+    unsigned long hw = getauxval(AT_HWCAP), hw2 = getauxval(AT_HWCAP2);
+    return ((hw & (1UL << 20)) ? 1 : 0) | ((hw2 & (1UL << 13)) ? 2 : 0);
+}
+#endif
 
 // 1: the sdot kernels, 0: portable C, 2: the arithmetic of TinyASR's WebAssembly build (src/cpu/wnum.h); decided
 // once (TINYDAM_KERNEL=scalar forces the portable loops, TINYDAM_KERNEL=wasm the wasm arithmetic)
@@ -71,7 +83,13 @@ static int kernel_path(void) {
 }
 
 double dam_q8_now(void) {
+#if defined(__APPLE__)
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+#else
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+#endif
 }
 
 int32_t dam_q8_path(void) {
@@ -771,43 +789,59 @@ void dam_q8_bn_relu(const float *x, size_t nx, uint64_t rows, uint64_t stride, u
 // ------------------------------------------------------------------------------------------------ libm
 
 // The C maths functions for dam.num.Libm: this Mac's libm (TinyASR on ARM), or under the wasm arithmetic the ones
-// TinyASR gets on WebAssembly (src/cpu/rlibm.h). A Rust sin_cos of one f64 is one __sincos_stret call on macOS, a
-// sin and a cos on wasm.
+// TinyASR gets on WebAssembly (src/cpu/rlibm.h). Android has bionic's libm, whose last bits differ from the Mac's
+// now and then (a comma or a word in a few hundred); TINYDAM_LIBM=portable takes rlibm.h's functions on any
+// machine, and then the Mac and a phone give the same bits. A Rust sin_cos of one f64 is one __sincos_stret call on macOS, a
+// sin and a cos on wasm (and on Android, with bionic's libm).
 typedef struct {
     double s;
     double c;
 } dam_sincos;
 
+static int portable_libm(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("TINYDAM_LIBM");
+        env = e != NULL && strcmp(e, "portable") == 0;
+    }
+    return kernel_path() == 2 || env;
+}
+
 float dam_libm_logf(float x) {
-    return kernel_path() == 2 ? rl_logf(x) : logf(x);
+    return portable_libm() ? rl_logf(x) : logf(x);
 }
 float dam_libm_atanf(float x) {
-    return kernel_path() == 2 ? rl_atanf(x) : atanf(x);
+    return portable_libm() ? rl_atanf(x) : atanf(x);
 }
 float dam_libm_cosf(float x) {
-    return kernel_path() == 2 ? rl_cosf(x) : cosf(x);
+    return portable_libm() ? rl_cosf(x) : cosf(x);
 }
 float dam_libm_sinf(float x) {
-    return kernel_path() == 2 ? rl_sinf(x) : sinf(x);
+    return portable_libm() ? rl_sinf(x) : sinf(x);
 }
 double dam_libm_log(double x) {
-    return kernel_path() == 2 ? rl_log(x) : log(x);
+    return portable_libm() ? rl_log(x) : log(x);
 }
 double dam_libm_cos(double x) {
-    return kernel_path() == 2 ? rl_cos(x) : cos(x);
+    return portable_libm() ? rl_cos(x) : cos(x);
 }
 double dam_libm_pow(double x, double y) {
-    return kernel_path() == 2 ? rl_pow(x, y) : pow(x, y);
+    return portable_libm() ? rl_pow(x, y) : pow(x, y);
 }
 dam_sincos dam_libm_sincos(double x) {
     dam_sincos r;
-    if (kernel_path() == 2) {
+    if (portable_libm()) {
         r.s = rl_sin(x);
         r.c = rl_cos(x);
     } else {
+#if defined(__APPLE__)
         struct __double2 v = __sincos_stret(x);
         r.s = v.__sinval;
         r.c = v.__cosval;
+#else
+        r.s = sin(x);
+        r.c = cos(x);
+#endif
     }
     return r;
 }

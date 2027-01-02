@@ -1,0 +1,9 @@
+// Which builds have a GPU: Metal on the Mac; the Android stand-in (src/metal/none.c) has none, so the CPU path is
+// the default there.
+
+test "the Mac build has Metal, so --cpu stays opt-in" {
+    provide { dam.gpu.Metal } {
+        assert dam.gpu.Metal.present() == 1
+        assert !dam.gpu.cpu_by_default()
+    }
+}
