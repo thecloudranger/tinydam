@@ -108,6 +108,14 @@ tinydam transcribe models/ar.tzf meeting.wav --lang ar --mix models/en-es-it-pt.
 
 tinydam cuts the recording at pauses and runs both models on each piece. It keeps the text of the model that is surer of its words. A sentence that switches language in the middle goes to one model as a whole.
 
+For English words inside Arabic sentences, such as "راجع الـ bearing stiffener":
+
+```sh
+tinydam transcribe models/ar.tzf note.wav --lang ar --mix-words models/en-es-it-pt.tzf:en
+```
+
+tinydam transcribes the recording in Arabic first. Then it looks for places where the Arabic model likely missed words: 2 s or more of speech with no words, and a lone article "ال" with the words after it. Only those places are decoded again, by both models, and the English words are kept where the English model is surer of them. A letter name followed by a number becomes a code, so "سي ٢٧" is written C27 and "جي أربعة" G4. Where the Arabic model missed nothing, the text stays exactly as it was.
+
 ## Speakers
 
 Label who speaks:
@@ -245,6 +253,20 @@ WER is for the GPU path; `--cpu` is within a point. Dialect podcasts that mix in
 
 WER here counts English words only, against the Whisper English transcript, so the Arabic pieces that `--mix` writes in Arabic count as errors. On Arabic-only recordings (the debate and the TV interview), `--mix` gives exactly the same text as Arabic alone. `--mix` takes 1.5 to 1.7 times as long as one model.
 
+### English words inside Arabic sentences
+
+We have no real recordings of this yet. The test clips are three Egyptian Arabic sentences with English engineering terms, about 7 s each, made with the macOS text-to-speech voices Majed and Samantha and joined word group by word group. Real speech has no such clean joins, so treat these numbers as a first check.
+
+| Clip | English words in it | Arabic alone | `--mix` | `--mix-words` on the GPU | `--mix-words --cpu` |
+|---|---|---|---|---|---|
+| A request, then a sentence in English | 9 | 0 | 0 | 9 | 9 |
+| Comparing codes like C27 and C72 | 6 | 0 (no text at all) | 3, C27 and C72 run together as C272, no Arabic | 4, one of the three Arabic words | 3 |
+| Two English terms after "الـ" | 4 | 0 | 0 | 2, and "plate girder" as "play gurder" | 2, and "play gurder" |
+
+Arabic-only recordings keep their text. On the 90 s clips of the street interviews, the debate, the news panel, the economy interview and the Sudanese podcast, `--mix-words` changed no word, on the GPU and with `--cpu`, and on the 90 s clips the time stayed within run-to-run noise (medians of three runs 5% faster to 2% slower). On the 9 s Gulf clip it took 107 ms instead of 99 ms on the GPU. On the 18 min debate it changed no word and took 7.8 s instead of 7.5 s. On the 60 min news panel it changed the text in 12 places, most of them English words added where the Arabic model had written nothing for 2 s or more of speech, and two Arabic words replaced; we have not checked these against the audio. It took 21.2 s instead of 19.8 s.
+
+On the mixed clips, `--mix-words` takes 3 to 4 times as long: 0.2 to 0.3 s instead of 0.08 s on the Mac.
+
 ### Matching TinyASR
 
 tinydam's text is byte-identical to TinyASR's Rust program at commit c2e03f2. The GPU path matches its f32 output, `--cpu` matches its int8 output, and beam 4 matches too.
@@ -296,7 +318,7 @@ adb push build/android/tinydam models/ar.tzf models/silero_vad.onnx /data/local/
 adb shell "cd /data/local/tmp && ./tinydam transcribe ar.tzf clip.wav --lang ar"
 ```
 
-A 120 s Arabic clip took 4.8 s on the Samsung Galaxy Z Fold 8 with 8 threads, and 12.2 s on the Nothing Phone 3a Pro with 1 thread (14 to 16 s with 8). The demo app picks a file or records 20 s and shows the text right to left, with speaker labels if you want them. A 25 s clip took 0.8 s on the Fold and 0.9 s on the Nothing. See [android/README.md](android/README.md).
+A 120 s Arabic clip took 4.8 s on the Samsung Galaxy Z Fold 8 with 8 threads, and 12.2 s on the Nothing Phone 3a Pro with 1 thread (14 to 16 s with 8). The demo app picks a file or records 20 s and shows the text right to left, with speaker labels if you want them. A 25 s clip took 0.8 s on the Fold and 0.9 s on the Nothing. The demo app's English words switch does what `--mix-words` does. On the phones, `--mix-words` took 0.3 to 0.6 s on the 7 s mixed clips on the Fold instead of 0.1 to 0.2 s, and 1.1 to 2.8 s on the Nothing instead of 0.5 to 0.7 s. On two 90 s Arabic clips it changed no word and the time stayed within run-to-run noise. See [android/README.md](android/README.md).
 
 To make the 16-bit speaker model yourself, download `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` from sherpa-onnx's [speaker recognition models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) and run:
 
@@ -311,7 +333,7 @@ tinydam campp16 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx camp
 - Runs on macOS with Apple silicon, and on arm64 Android phones on the CPU (built from source). The Android program has no microphone: `live` takes `--wav`, or an app feeds it through the library.
 - Reads only WAV: 16 kHz, mono, 16-bit.
 - Tested with the Arabic and the English model. TinyASR publishes 38 language models. Ten more use the same kind of encoder and will likely work, but are untested. The rest use a newer encoder that tinydam does not read yet.
-- English words inside Arabic sentences come out in Arabic letters, and `--mix` cannot split a sentence between the two languages.
+- Without `--mix-words`, English words inside Arabic sentences come out in Arabic letters or not at all, and `--mix` cannot split a sentence between the two languages. `--mix-words` is tested on text-to-speech clips only. It misses English words that the Arabic model wrote in Arabic letters with no pause and no lone "ال" before them. On the phones, with their CPU arithmetic, the third clip lost "plate girder" and the second wrote "grid G4" as "gridge four".
 - Speaker labels tell voices apart. They don't say who the speakers are.
 
 ## Credits and license
