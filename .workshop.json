@@ -1,0 +1,12 @@
+{
+  "base": "main",
+  "checks": [
+    {"name": "build", "run": "make build", "files": ["src/**", "*.blood", "Makefile"]},
+    {"name": "test", "run": "make test", "files": ["src/**", "*.blood", "Makefile"]},
+    {"name": "no-media", "run": "! git ls-files | grep -iE '\\.(wav|mp3|m4a|opus|ogg|flac|aac|mp4|mov|webm)$'", "files": ["**"]}
+  ],
+  "generated": [],
+  "tests": ["src/*_tests.blood", "src/**/*_tests.blood"],
+  "link": ["models", ".toolchain"],
+  "write": null
+}
