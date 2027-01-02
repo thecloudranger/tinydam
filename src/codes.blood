@@ -1,0 +1,303 @@
+/// Letter and number codes (`--mix-words`): an Arabic letter name of an English letter followed by a number
+/// ("سي ٢٧", "جي أربعة", "سي سبعة وعشرين") is written as a Latin code (C27, G4, C27), and the English model's
+/// split "C 27" as C27. Only a letter name directly followed by a number changes, so a word that is also a letter
+/// name ("دي", "بي") stays as it is without one; the letter names that are common Arabic words before a number
+/// ("في", "أو", "إن", "أم", "زي", "اي") are not read as letters at all. Two codes in a row stay two.
+namespace dam.codes
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.scalar_at(s, at)
+        out.push(c)
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    out
+}
+
+priv fn str_of(cs: [u32]) -> str {
+    let s = ""
+    for c in cs {
+        std.text.push_scalar(mut s, c)
+    }
+    s
+}
+
+/// Punctuation a word may end with (kept after the code).
+priv fn is_trail(c: u32) -> bool {
+    c == 0x2e || c == 0x2c || c == 0x3f || c == 0x21 || c == 0x3a || c == 0x3b || c == 0x60c || c == 0x61b || c == 0x61f || c == 0x2026
+}
+
+/// A word split into its body and its trailing punctuation.
+priv fn split_trail(w: str) -> (str, str) {
+    let cs = chars_of(w)
+    let n = cs.len()
+    while n > 0 && is_trail(cs[n - 1]) {
+        n -= 1
+    }
+    (str_of(cs[0..n]), str_of(cs[n..cs.len()]))
+}
+
+/// The Latin letter an Arabic letter name stands for, if it is one that is not also a common word before a number.
+pub fn letter(w: str) -> Option<str> {
+    let t = w.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+    if t == "ايه" { return .Some("A") }
+    if t == "بي" { return .Some("B") }
+    if t == "سي" { return .Some("C") }
+    if t == "دي" { return .Some("D") }
+    if t == "اف" { return .Some("F") }
+    if t == "جي" { return .Some("G") }
+    if t == "اتش" || t == "اش" { return .Some("H") }
+    if t == "جاي" || t == "جيه" { return .Some("J") }
+    if t == "كيه" { return .Some("K") }
+    if t == "ام" && w.starts_with("إ") { return .Some("M") }
+    if t == "كيو" { return .Some("Q") }
+    if t == "ار" { return .Some("R") }
+    if t == "اس" { return .Some("S") }
+    if t == "تي" { return .Some("T") }
+    if t == "يو" { return .Some("U") }
+    if t == "دبليو" { return .Some("W") }
+    if t == "اكس" { return .Some("X") }
+    if t == "واي" { return .Some("Y") }
+    if t == "زد" { return .Some("Z") }
+    .None
+}
+
+/// A digit's value: Latin, Arabic-Indic or Eastern Arabic-Indic.
+priv fn digit(c: u32) -> Option<u64> {
+    if c >= 0x30 && c <= 0x39 { return .Some((c - 0x30).to_u64()) }
+    if c >= 0x660 && c <= 0x669 { return .Some((c - 0x660).to_u64()) }
+    if c >= 0x6f0 && c <= 0x6f9 { return .Some((c - 0x6f0).to_u64()) }
+    .None
+}
+
+/// A word of digits only, in Latin digits.
+pub fn digits(w: str) -> Option<str> {
+    let cs = chars_of(w)
+    if cs.is_empty() {
+        return .None
+    }
+    let s = ""
+    for c in cs {
+        let .Some(d) = digit(c) else {
+            return .None
+        }
+        s.push("$d")
+    }
+    .Some(s)
+}
+
+/// Units 0-9 as Arabic (MSA and Egyptian spellings) or English number words written in Arabic letters.
+priv fn unit(w: str) -> Option<u64> {
+    let t = w.replace("أ", "ا").replace("إ", "ا").replace("ة", "ه")
+    if t == "صفر" || t == "زيرو" { return .Some(0) }
+    if t == "واحد" || t == "ون" { return .Some(1) }
+    if t == "اتنين" || t == "اثنين" || t == "اثنان" || t == "تو" { return .Some(2) }
+    if t == "تلاته" || t == "ثلاثه" || t == "تلاتة" || t == "ثري" || t == "تري" { return .Some(3) }
+    if t == "اربعه" || t == "فور" { return .Some(4) }
+    if t == "خمسه" || t == "فايف" { return .Some(5) }
+    if t == "سته" || t == "سكس" { return .Some(6) }
+    if t == "سبعه" || t == "سفن" || t == "سيفن" { return .Some(7) }
+    if t == "تمانيه" || t == "ثمانيه" || t == "ايت" { return .Some(8) }
+    if t == "تسعه" || t == "ناين" { return .Some(9) }
+    .None
+}
+
+/// 10-19 (MSA and Egyptian).
+priv fn teen(w: str) -> Option<u64> {
+    let t = w.replace("أ", "ا").replace("إ", "ا").replace("ة", "ه")
+    if t == "عشره" || t == "تن" { return .Some(10) }
+    if t == "حداشر" || t == "احداشر" { return .Some(11) }
+    if t == "اتناشر" { return .Some(12) }
+    if t == "تلتاشر" { return .Some(13) }
+    if t == "اربعتاشر" { return .Some(14) }
+    if t == "خمستاشر" { return .Some(15) }
+    if t == "ستاشر" { return .Some(16) }
+    if t == "سبعتاشر" { return .Some(17) }
+    if t == "تمنتاشر" { return .Some(18) }
+    if t == "تسعتاشر" { return .Some(19) }
+    .None
+}
+
+/// 20-90, with or without the "و" (and) before it.
+priv fn tens(w: str) -> Option<u64> {
+    let t = w.replace("أ", "ا")
+    if t.starts_with("و") && t.len() > 2 {
+        let rest: str = t[2..t.len()].clone()
+        t = rest
+    }
+    if t == "عشرين" || t == "عشرون" { return .Some(20) }
+    if t == "تلاتين" || t == "ثلاثين" { return .Some(30) }
+    if t == "اربعين" { return .Some(40) }
+    if t == "خمسين" { return .Some(50) }
+    if t == "ستين" { return .Some(60) }
+    if t == "سبعين" { return .Some(70) }
+    if t == "تمانين" || t == "ثمانين" { return .Some(80) }
+    if t == "تسعين" { return .Some(90) }
+    .None
+}
+
+/// An English number word up to 99 ("seven", "twenty-seven", "Seventy").
+pub fn english(w: str) -> Option<u64> {
+    let t = std.text.lower(w)
+    let units: Vec<str> = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"]
+    let tens: Vec<str> = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    for k in 0..units.len() {
+        if t == units[k] {
+            return .Some(k)
+        }
+    }
+    let parts = t.split("-")
+    for k in 2..tens.len() {
+        if parts[0] == tens[k] {
+            if parts.len() == 1 {
+                return .Some(k * 10)
+            }
+            if parts.len() == 2 {
+                for u in 1..10 {
+                    if parts[1] == units[u] {
+                        return .Some(k * 10 + u)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The number at the start of `ws[i..]` (words without their trailing punctuation): its digits and how many words
+/// it takes. A digits word; a compound "سبعة وعشرين" (27); a teen; a tens word; or a run of units read digit by
+/// digit ("سبعة اتنين": 72). None when no number starts there.
+pub fn number(ws: [str], i: u64) -> Option<(str, u64)> {
+    if i >= ws.len() {
+        return .None
+    }
+    if digits(ws[i]) is .Some(d) {
+        return .Some((d, 1))
+    }
+    if english(ws[i]) is .Some(v) {
+        return .Some(("$v", 1))
+    }
+    if teen(ws[i]) is .Some(v) {
+        return .Some(("$v", 1))
+    }
+    if tens(ws[i]) is .Some(v) {
+        return .Some(("$v", 1))
+    }
+    let .Some(u) = unit(ws[i]) else {
+        return .None
+    }
+    if i + 1 < ws.len() && ws[i + 1].starts_with("و") {
+        if tens(ws[i + 1]) is .Some(v) {
+            return .Some(("${v + u}", 2))
+        }
+    }
+    let s = "$u"
+    let j = i + 1
+    while j < ws.len() {
+        let .Some(v) = unit(ws[j]) else {
+            break
+        }
+        s.push("$v")
+        j += 1
+    }
+    .Some((s, j - i))
+}
+
+/// A Latin capital letter alone ("C"), as the English model writes the letter of a code.
+priv fn latin_letter(w: str) -> bool {
+    w.len() == 1 && std.text.byte(w, 0) >= 0x41 && std.text.byte(w, 0) <= 0x5a && w != "I" && w != "A"
+}
+
+/// The words with letter and number codes written as codes; a code takes the first word's start and the last
+/// word's end, and the trailing punctuation of its last word.
+pub fn fix(ws: [dam.file.Word]) -> Vec<dam.file.Word> {
+    let ts: Vec<str> = []
+    for w in ws {
+        ts.push(w.text.clone())
+    }
+    let out: Vec<dam.file.Word> = []
+    for (a, b, t) in plan(ts) {
+        out.push(dam.file.Word { text: t.clone(), start: ws[a].start, end: ws[b].end })
+    }
+    out
+}
+
+/// The words after `fix` as (first word, last word, text), for any list of words.
+pub fn plan(ws: [str]) -> Vec<(u64, u64, str)> {
+    let bodies: Vec<str> = []
+    let trails: Vec<str> = []
+    for w in ws {
+        let (b, t) = split_trail(w)
+        bodies.push(b)
+        trails.push(t)
+    }
+    let out: Vec<(u64, u64, str)> = []
+    let i: u64 = 0
+    while i < ws.len() {
+        // the letter must not end a sentence or clause itself
+        let lt = if trails[i].is_empty() { letter(bodies[i]) ?? (if latin_letter(bodies[i]) { bodies[i].clone() } else { "" }) } else { "" }
+        if !lt.is_empty() {
+            if number(bodies, i + 1) is .Some((d, k)) {
+                let last = i + k
+                // a number of several words must not end a clause before its last word
+                let clean = true
+                for j in i + 1..last {
+                    if !trails[j].is_empty() {
+                        clean = false
+                    }
+                }
+                if clean {
+                    out.push((i, last, "$lt$d${trails[last]}"))
+                    i = last + 1
+                    continue
+                }
+            }
+        }
+        out.push((i, i, ws[i].clone()))
+        i += 1
+    }
+    out
+}
+
+priv fn texts(ws: [dam.file.Word]) -> str {
+    let s: Vec<str> = []
+    for w in ws {
+        s.push(w.text.clone())
+    }
+    std.text.join(s, " ")
+}
+
+priv fn words_of(t: str) -> Vec<dam.file.Word> {
+    let out: Vec<dam.file.Word> = []
+    let k = 0.0f32
+    for p in t.split(" ") {
+        out.push(dam.file.Word { text: p.clone(), start: k, end: k + 0.5f32 })
+        k = k + 1.0f32
+    }
+    out
+}
+
+test "letter names with a number become codes" {
+    assert texts(fix(words_of("قارن سي ٢٧ مع سي 72 عند جي أربعة."))) == "قارن C27 مع C72 عند G4."
+    assert texts(fix(words_of("عند جي فور"))) == "عند G4"
+    assert texts(fix(words_of("راجع سي سبعة وعشرين"))) == "راجع C27"
+    assert texts(fix(words_of("column C 27 and C 72."))) == "column C27 and C72."
+    assert texts(fix(words_of("C twenty-seven, grid G four."))) == "C27, grid G4."
+    assert english("Seventy") == .Some(70) && english("nine") == .Some(9) && english("twentyish") == .None
+    let w = fix(words_of("قارن سي ٢٧ مع"))
+    assert w.len() == 3 && w[1].start == 1.0f32 && w[1].end == 2.5f32
+}
+
+test "words that are letter names stay without a number; common words are not letters" {
+    assert texts(fix(words_of("الكتاب دي حلو"))) == "الكتاب دي حلو"
+    assert texts(fix(words_of("في 2020 كان"))) == "في 2020 كان"
+    assert texts(fix(words_of("اتنين أو تلاتة"))) == "اتنين أو تلاتة"
+    assert texts(fix(words_of("زي ٣ مرات"))) == "زي ٣ مرات"
+    assert texts(fix(words_of("جي، ٢٧"))) == "جي، ٢٧"
+    assert texts(fix(words_of("I 2 A 3"))) == "I 2 A 3"
+    // two codes stay two
+    assert texts(fix(words_of("C27 C72"))) == "C27 C72"
+    assert texts(fix(words_of("سي 27 سي 72"))) == "C27 C72"
+}

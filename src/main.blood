@@ -2,7 +2,7 @@
 /// build (`make android`) has no GPU and no microphone, so it always runs on the CPU and `live` needs `--wav`.
 ///   tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH]
 ///                      [--format text|tsv|srt|vtt] [--words] [--speakers auto|N] [--speaker-model PATH]
-///                      [--mix MODEL2.tzf:LANG2 [--mix-bias B]]
+///                      [--mix MODEL2.tzf:LANG2 | --mix-words MODEL2.tzf:LANG2] [--mix-bias B]
 ///     `--cpu` multiplies as TinyASR does by default on this CPU: int8 / int4 weights kept, activations quantized
 ///     to int8 per group (its output, byte for byte); `--f32` widens every weight to f32 instead (TinyASR's
 ///     INT8_DOT=0 path, which the GPU also follows). BLOOD_THREADS caps the threads (all cores by default).
@@ -27,6 +27,12 @@
 ///     greedily by both, and the words of the one surer of them kept (dam.asr.mix_second). `--mix-bias B` adds B to
 ///     the second model's mean token log-probability (0 by default; > 0 favours it). 1.5-1.7x the time of one model. Not with
 ///     `--fixed`, `--cpu-lanes` or `--beam` over 1. TINYDAM_MIX_TRACE=1 prints every piece with both texts on stderr.
+///     `--mix-words MODEL2.tzf:LANG2` keeps words of the second model's language inside the first's sentences
+///     (English words in Arabic speech): the first model's transcript as usual, then only the stretches where it
+///     likely missed such words (2 s or more of speech with no words, a lone article "ال" and the words after it)
+///     decoded again by both models, and the second model's words kept where it is surer (dam.mixw); letter names
+///     with a number become codes ("سي ٢٧" C27, dam.codes). A recording without such stretches gets the first
+///     model's text unchanged. TINYDAM_MIX_TRACE=1 prints every stretch.
 ///   tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--vad-model PATH] [--speaker-model PATH]
 ///     Speaker turns only (no transcript), as RTTM on stdout; MODEL.tzf gives only the VAD thresholds.
 ///   tinydam campp16 CAMPP.onnx OUT.campp16   (the CAM++ weights at 16 bits, about 14 MB; `--speaker-model` takes
@@ -52,7 +58,7 @@ namespace dam
 const BATCH: u64 = 8
 
 priv fn usage() -> str {
-    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH] [--mix MODEL2.tzf:LANG2 [--mix-bias B]]\n         (--mix: a recording in two languages, each piece from the model surer of its words)\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--beam N] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
+    "usage: tinydam transcribe MODEL.tzf FILE.wav --lang CODE [--cpu [--f32] | --cpu-lanes N] [--beam N] [--fixed [--batch N]] [--vad-model PATH] [--format text|tsv|srt|vtt] [--words] [--speakers auto|N [--no-smooth]] [--speaker-model PATH] [--mix MODEL2.tzf:LANG2 | --mix-words MODEL2.tzf:LANG2] [--mix-bias B]\n         (--mix: a recording in two languages, each piece from the model surer of its words; --mix-words: the second language's words inside the first's sentences)\n       tinydam diarize MODEL.tzf FILE.wav [--speakers auto|N] [--no-smooth] [--vad-model PATH] [--speaker-model PATH]\n       tinydam campp16 CAMPP.onnx OUT.campp16\n       tinydam vad-probs VAD.onnx FILE.wav OUT.bin\n       tinydam compare MODEL.tzf FILE.wav --lang CODE\n       tinydam live MODEL.tzf --lang CODE [--wav FILE.wav [--fast]] [--sim] [--partials] [--events] [--chunk N] [--cpu [--f32]] [--beam N] [--speakers auto|N [--no-smooth]] [--speaker-model PATH]\n       tinydam gpu-selftest\n"
 }
 
 /// The VAD model: `given`, else silero_vad.onnx next to the recognizer.
@@ -475,6 +481,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     let speaker_model = ""
     let smoothing = true
     let mix = ""
+    let mix_words = false
     let mix_bias = 0.0f32
     let batch = BATCH
     let lo = LiveOpts { wav: "", fast: false, sim: false, partials: false, events: false, chunk: 5120, cpu: false, f32: false, beam: 1, speakers: "", smoothing: true, speaker_model: "" }
@@ -571,6 +578,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
             i += 2
         } else if args[i] == "--mix" && i + 1 < args.len() {
             mix = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--mix-words" && i + 1 < args.len() {
+            mix = args[i + 1].clone()
+            mix_words = true
             i += 2
         } else if args[i] == "--mix-bias" && i + 1 < args.len() {
             let v = std.num.parse_f64(args[i + 1]) catch {
@@ -796,7 +807,20 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         }
         let vf = model.speech_flags(audio, vad, mut tm)
         let ws: Vec<dam.file.Word> = []
-        if mix2.get_view(0) is .Some(m2) {
+        if mix_words && mix2.get_view(0) is .Some(m2) {
+            // the first model's transcript, its likely words of the other language decoded again by both
+            // (dam.mixw), then letter and number codes (dam.codes)
+            let first = model.transcribe_flags(audio, k, vf, use_gpu, opts, mut tm)
+            let trace: Vec<dam.mixw.Trace> = []
+            let mixed = dam.mixw.mix_words(model, m2, audio, k, k2, vf, move first, use_gpu, mix_bias, mut tm, mut trace)
+            ws = dam.codes.fix(mixed)
+            if std.sys.Env.var("TINYDAM_MIX_TRACE") is .Some(_) {
+                // a b (s) empty n1 t1 l1 n2 t2 l2 model text1 text2 after
+                for g in trace {
+                    std.sys.Stdio.eprintln("mixw\t${g.a}\t${g.b}\t${if g.empty { 1u64 } else { 0u64 }}\t${g.n1}\t${g.t1}\t${g.l1}\t${g.n2}\t${g.t2}\t${g.l2}\t${if g.second { 2u64 } else { 1u64 }}\t${g.text1}\t${g.text2}\t${g.after}")
+                }
+            }
+        } else if mix2.get_view(0) is .Some(m2) {
             // each piece decoded by both models, the surer one's words kept (dam.asr.transcribe_mix)
             let vf2 = m2.speech_flags(audio, vad, mut tm)
             let segs: Vec<dam.asr.MixSeg> = []

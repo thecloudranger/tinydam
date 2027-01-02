@@ -1,0 +1,849 @@
+/// English words inside Arabic sentences (`--mix-words`): the recording is transcribed by the first model as usual,
+/// then the stretches where it likely missed words of the second model's language are decoded again by both models,
+/// and the second model's words kept where it is surer of them (`choose`). A stretch is speech the first model
+/// wrote no words for (GAP_SPEECH or more of it between two words), or the Arabic article written alone ("ال",
+/// which the Arabic model writes before a word it does not know) and the words after it. The first model's words
+/// outside the stretches stay as they are, and a recording without stretches costs nothing more.
+namespace dam.mixw
+
+/// Frames of silence before and after the audio of a stretch (the models write little from speech that starts at
+/// the first frame).
+const LEAD: u64 = 12
+const TAIL: u64 = 20
+/// How late the transducer writes a word after its sound (s), as dam.text.
+const LAG: f64 = 0.32
+/// Speech without words that makes a stretch (s).
+pub const GAP_SPEECH: f64 = 2.0
+/// Stretches closer than this are one (s).
+const JOIN: f64 = 0.4
+/// Audio decoded on each side of a stretch (s).
+const PAD: f64 = 0.15
+/// The word after a lone article is this close to it at most, else the article's stretch is the speech up to it (s).
+const ARTICLE_NEXT: f64 = 1.0
+/// Words of a phrase after a lone article are closer together than this (s).
+const PHRASE_PAUSE: f64 = 0.3
+/// A stretch is decoded in windows of at most this long, cut at the quietest frame (s).
+const WIN: f64 = 2.5
+/// Audio on each side of a stretch whose words are weighed too, against a bias towards the first model (s).
+const EXT: f64 = 0.15
+/// A group this close to a stretch is inside it (the first model's word next to speech it wrote nothing for) (s).
+const EDGE: f64 = 0.1
+/// Bias (mean token log-probability) for the second model's words inside a stretch, and against them beside it.
+const IN_BIAS: f32 = 0.2
+const OUT_BIAS: f32 = 0.2
+/// A word sounding longer than this is not the second model's (it runs words together) (s).
+const LONGEST_WORD: f64 = 1.5
+/// The first model's words of a new decoding taken in where it had written none: at least this sure, and no word of
+/// the transcript this close (s).
+const NEW_SURE: f32 = -0.45
+const NEW_CLEAR: f64 = 0.3
+/// How sure a word of the transcript counts when the new decoding of the first model left it out.
+const OVER_SURE: f32 = -0.25
+/// The second model's words where the first wrote none: at least this sure, and this many letters.
+const ALONE_SURE: f32 = -0.65f32
+const ALONE_LETTERS: u64 = 5
+
+priv fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.scalar_at(s, at)
+        out.push(c)
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    out
+}
+
+priv fn is_latin(c: u32) -> bool {
+    (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)
+}
+
+/// Letters of a text.
+pub fn letters(t: str) -> u64 {
+    let n: u64 = 0
+    for c in chars_of(t) {
+        if std.text.is_alphabetic(std.text.Char(c)) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A word that starts with a Latin letter.
+priv fn latin_start(w: str) -> bool {
+    let cs = chars_of(w)
+    !cs.is_empty() && is_latin(cs[0])
+}
+
+/// The Arabic article written alone.
+pub fn is_article(w: str) -> bool {
+    w == "ال" || w == "الـ"
+}
+
+
+/// A stretch to decode again (s): `a`..`b`, and whether the first model wrote no words there.
+@derive(Copy)
+pub struct Span {
+    a: f64
+    b: f64
+    empty: bool
+}
+
+/// Speech frames of `vf` in [a, b) s, and the times of the first and last of them (s).
+priv fn speech_in(vf: [bool], a: f64, b: f64) -> (u64, f64, f64) {
+    let fa = std.num.max(std.f64.round(a / 0.04).to_i64(), 0).to_u64()
+    let fb = std.num.min(std.num.max(std.f64.round(b / 0.04).to_i64(), 0).to_u64(), vf.len())
+    let n: u64 = 0
+    let first: f64 = -1.0
+    let last: f64 = -1.0
+    let f = fa
+    while f < fb {
+        if vf[f] {
+            n += 1
+            if first < 0.0 {
+                first = f.to_f64() * 0.04
+            }
+            last = (f + 1).to_f64() * 0.04
+        }
+        f += 1
+    }
+    (n, first, last)
+}
+
+/// The stretches of a transcript to decode again, in time order, joined when closer than JOIN.
+pub fn find_spans(ws: [dam.file.Word], vf: [bool]) -> Vec<Span> {
+    let raw: Vec<Span> = []
+    let prev = 0.0
+    for i in 0..ws.len() + 1 {
+        let next = if i < ws.len() { ws[i].start.to_f64() } else { vf.len().to_f64() * 0.04 }
+        let (n, first, last) = speech_in(vf, prev, next)
+        if n.to_f64() * 0.04 >= GAP_SPEECH {
+            raw.push(Span { a: first, b: last, empty: true })
+        }
+        if i < ws.len() {
+            let w = ws[i]
+            // (a word after it already in Latin letters: the first model wrote it)
+            if is_article(w.text) && !(i + 1 < ws.len() && latin_start(ws[i + 1].text)) {
+                // the word after it (within ARTICLE_NEXT) and the words after that to the next pause; else the
+                // speech up to the next word
+                let e = w.end.to_f64() + 0.2
+                let j = i + 1
+                if j < ws.len() && ws[j].start.to_f64() - w.end.to_f64() < ARTICLE_NEXT {
+                    e = ws[j].end.to_f64()
+                    j += 1
+                    while j < ws.len() && ws[j].start.to_f64() - ws[j - 1].end.to_f64() < PHRASE_PAUSE {
+                        e = ws[j].end.to_f64()
+                        j += 1
+                    }
+                } else if j < ws.len() {
+                    e = ws[j].start.to_f64()
+                } else {
+                    e = vf.len().to_f64() * 0.04
+                }
+                raw.push(Span { a: w.end.to_f64(), b: e, empty: true })
+            }
+            prev = std.num.max(prev, w.end.to_f64())
+        }
+    }
+    let out: Vec<Span> = []
+    for s in raw {
+        if !out.is_empty() {
+            let l = out.len() - 1
+            if s.a - out[l].b < JOIN {
+                if s.b > out[l].b {
+                    out[l].b = s.b
+                }
+                out[l].empty = out[l].empty && s.empty
+                continue
+            }
+        }
+        out.push(s)
+    }
+    // a stretch holds words of the first model when any word's middle is in it
+    for k in 0..out.len() {
+        for w in ws {
+            let mid = (w.start.to_f64() + w.end.to_f64()) / 2.0
+            if mid >= out[k].a && mid <= out[k].b {
+                out[k].empty = false
+            }
+        }
+    }
+    out
+}
+
+/// A word of a stretch's decoding: text, times of its sound (s), its tokens and their summed log-probability.
+pub struct SW {
+    w: str
+    s: f64
+    e: f64
+    n: u64
+    lp: f32
+}
+
+/// Tokens -> words with times (s; `t0`: the time of frame 0) and log-probabilities.
+pub fn scored_words(pieces: Vec<str>, toks: [dam.decoder.Token], lp: [f32], t0: f64) -> Vec<SW> {
+    let out: Vec<SW> = []
+    for i in 0..toks.len() {
+        let k = toks[i]
+        if k.id == dam.text.EOU_TOKEN {
+            continue
+        }
+        let p = if k.id < pieces.len() { pieces[k.id].clone() } else { "" }
+        let t = t0 + k.frame.to_f64() * 0.04
+        let l = if i < lp.len() { lp[i] } else { 0.0f32 }
+        if !out.is_empty() && !p.starts_with("▁") {
+            let last = out.len() - 1
+            out[last].w.push(p)
+            out[last].n += 1
+            out[last].lp = out[last].lp + l
+            if dam.text.has_alnum(p) {
+                out[last].e = t + 0.04 - LAG
+            }
+        } else {
+            out.push(SW { w: p.replace("▁", ""), s: t - LAG, e: t + 0.04 - LAG, n: 1, lp: l })
+        }
+    }
+    out.retain { w => !w.w.is_empty() }
+    out
+}
+
+/// The audio of [a, b) s with LEAD frames of silence before and TAIL after, and the time of its frame 0 (s).
+pub fn span_audio(audio: [f32], a: f64, b: f64) -> (Vec<f32>, f64) {
+    let fr = dam.file.FR
+    let sa = std.num.max(std.f64.round(a / 0.04).to_i64(), 0).to_u64() * fr
+    let sb = std.num.min(std.num.max(std.f64.round(b / 0.04).to_i64(), 0).to_u64() * fr, audio.len())
+    let n = if sb > sa { sb - sa } else { 0 }
+    let x: Vec<f32> = Vec.filled((LEAD + TAIL) * fr + n, 0.0f32)
+    for i in 0..n {
+        x[LEAD * fr + i] = audio[sa + i]
+    }
+    (x, (sa / fr).to_f64() * 0.04 - LEAD.to_f64() * 0.04)
+}
+
+/// The words of a stretch's decoding whose middle is in [a, b].
+pub fn core(ws: [SW], a: f64, b: f64) -> Vec<SW> {
+    let out: Vec<SW> = []
+    for w in ws {
+        let mid = (w.s + w.e) / 2.0
+        if mid >= a && mid <= b {
+            out.push(SW { w: w.w.clone(), s: w.s, e: w.e, n: w.n, lp: w.lp })
+        }
+    }
+    out
+}
+
+/// Tokens, mean log-probability and letters and digits of some words.
+pub fn stats(ws: [SW]) -> (u64, f32, u64) {
+    let n: u64 = 0
+    let lp = 0.0f32
+    let l: u64 = 0
+    for w in ws {
+        n += w.n
+        lp = lp + w.lp
+        for c in chars_of(w.w) {
+            if std.text.is_alphanumeric(std.text.Char(c)) {
+                l += 1
+            }
+        }
+    }
+    (n, if n > 0 { lp / n.to_f32() } else { 0.0f32 }, l)
+}
+
+priv fn ends_sentence(w: str) -> bool {
+    w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("؟")
+}
+
+priv fn strip_end(w: str) -> str {
+    let s = w.clone()
+    while s.ends_with(".") || s.ends_with("?") || s.ends_with("!") || s.ends_with(",") {
+        let t: str = s[0..s.len() - 1].clone()
+        s = t
+    }
+    s
+}
+
+/// The first letter in lower case, unless the word is "I", "I'..." or has capitals after its first letter (PDF).
+pub fn lower_first(w: str) -> str {
+    if w.len() < 2 || w == "I" || w.starts_with("I'") {
+        return w.clone()
+    }
+    let b0 = std.text.byte(w, 0)
+    if b0 < 0x41 || b0 > 0x5a {
+        return w.clone()
+    }
+    // a lower-case letter after the first, and no capital or digit (PDF, C72 stay)
+    let lower = false
+    for i in 1..w.len() {
+        let b = std.text.byte(w, i)
+        if (b >= 0x41 && b <= 0x5a) || (b >= 0x30 && b <= 0x39) {
+            return w.clone()
+        }
+        if b >= 0x61 && b <= 0x7a {
+            lower = true
+        }
+    }
+    if !lower {
+        return w.clone()
+    }
+    let s = ""
+    std.text.push_byte(mut s, b0 + 32)
+    let rest: str = w[1..w.len()].clone()
+    s.push(rest)
+    s
+}
+
+/// The transcript with the words in [a, b] (by their middle) replaced by `put` (SW times), the stretch's words
+/// joined into the sentence around it: the first in lower case unless a sentence starts there, the sentence end of
+/// the last replaced word kept, and no sentence end of its own when the sentence goes on.
+pub fn splice(ws: [dam.file.Word], a: f64, b: f64, put: [SW]) -> Vec<dam.file.Word> {
+    let out: Vec<dam.file.Word> = []
+    let i: u64 = 0
+    while i < ws.len() && (ws[i].start.to_f64() + ws[i].end.to_f64()) / 2.0 < a {
+        out.push(dam.file.Word { text: ws[i].text.clone(), start: ws[i].start, end: ws[i].end })
+        i += 1
+    }
+    let gone_end = false
+    let gone_any = false
+    while i < ws.len() && (ws[i].start.to_f64() + ws[i].end.to_f64()) / 2.0 <= b {
+        gone_end = ends_sentence(ws[i].text)
+        gone_any = true
+        i += 1
+    }
+    let starts = out.is_empty() || ends_sentence(out[out.len() - 1].text)
+    // a run the model wrote in title case ("Bearing Stiffener") is lower case inside a sentence
+    let title = put.len() > 1
+    for p in put {
+        if lower_first(p.w) == p.w && !(p.w == "I" || p.w.starts_with("I'")) {
+            title = false
+        }
+    }
+    for k in 0..put.len() {
+        let t = put[k].w.clone()
+        if (k == 0 || title) && !starts {
+            t = lower_first(t)
+        }
+        // the models end what they hear before the silence around a stretch with a sentence end: only the
+        // transcript's own ends stay
+        let last = k + 1 == put.len()
+        if ends_sentence(t) && !(last && gone_end) {
+            t = strip_end(t)
+        }
+        if last && gone_any && gone_end && !ends_sentence(t) {
+            t = strip_end(t)
+            t.push(".")
+        }
+        let s = std.num.max(put[k].s, a - PAD).to_f32()
+        let e = std.num.max(put[k].e, put[k].s + 0.04).to_f32()
+        out.push(dam.file.Word { text: t, start: s, end: e })
+    }
+    while i < ws.len() {
+        out.push(dam.file.Word { text: ws[i].text.clone(), start: ws[i].start, end: ws[i].end })
+        i += 1
+    }
+    out
+}
+
+/// "ال" before a word in Latin letters is written "الـ" (the article joined to the foreign word).
+pub fn join_articles(mut ws: Vec<dam.file.Word>) {
+    for i in 0..ws.len() {
+        if ws[i].text == "ال" && i + 1 < ws.len() {
+            if latin_start(ws[i + 1].text) {
+                ws[i].text = "الـ"
+            }
+        }
+    }
+}
+
+/// A row of TINYDAM_MIX_TRACE for `--mix-words`: a window of a stretch (s), whether the transcript had no words
+/// there, both models' words there with their tokens, mean log-probability and letters, whether any of the second
+/// model's were kept, and the transcript after it.
+pub struct Trace {
+    a: f64
+    b: f64
+    empty: bool
+    n1: u64
+    t1: f32
+    l1: u64
+    n2: u64
+    t2: f32
+    l2: u64
+    second: bool
+    text1: str
+    text2: str
+    after: str
+}
+
+priv fn join(ws: [SW]) -> str {
+    let s: Vec<str> = []
+    for w in ws {
+        let c = std.f32.round(w.lp / w.n.to_f32() * 100.0f32) / 100.0f32
+        let t0 = std.f64.round(w.s * 100.0) / 100.0
+        let t1 = std.f64.round(w.e * 100.0) / 100.0
+        s.push("${w.w}[$t0-$t1 ${w.n} $c]")
+    }
+    std.text.join(s, " ")
+}
+
+priv fn show(ws: [dam.file.Word]) -> str {
+    let s: Vec<str> = []
+    for w in ws {
+        let t0 = std.f32.round(w.start * 100.0f32) / 100.0f32
+        let t1 = std.f32.round(w.end * 100.0f32) / 100.0f32
+        s.push("${w.text}[$t0-$t1]")
+    }
+    std.text.join(s, " ")
+}
+
+priv fn to_words(ws: [SW]) -> Vec<dam.file.Word> {
+    let out: Vec<dam.file.Word> = []
+    for w in ws {
+        out.push(dam.file.Word { text: w.w.clone(), start: w.s.to_f32(), end: std.num.max(w.e, w.s + 0.04).to_f32() })
+    }
+    out
+}
+
+/// One model's words on [a, b] (s), decoded from [a - PAD, b + PAD] with silence around it.
+priv fn decode(m: dam.asr.Model, mut r: dam.gencoder.Run, audio: [f32], a: f64, b: f64, lang: u64, gpu: bool, mut tm: dam.asr.Times) -> Vec<SW> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let (x, t0) = span_audio(audio, a - PAD, b + PAD)
+    let sc = m.scored(mut r, x, lang, gpu, mut tm)
+    core(codes_sw(scored_words(m.pieces, sc.toks, sc.lp, t0)), a, b)
+}
+
+/// Letter and number codes (dam.codes) in a stretch's words: a code is one word of its words' tokens.
+pub fn codes_sw(ws: [SW]) -> Vec<SW> {
+    let ts: Vec<str> = []
+    for w in ws {
+        ts.push(w.w.clone())
+    }
+    let out: Vec<SW> = []
+    for (a, b, t) in dam.codes.plan(ts) {
+        let n: u64 = 0
+        let lp = 0.0f32
+        for k in a..b + 1 {
+            n += ws[k].n
+            lp = lp + ws[k].lp
+        }
+        out.push(SW { w: t.clone(), s: ws[a].s, e: ws[b].e, n, lp })
+    }
+    out
+}
+
+/// [a, b] (s) cut into windows of at most WIN, each cut at the quietest frame of its middle.
+pub fn windows(audio: [f32], a: f64, b: f64) -> Vec<(f64, f64)> {
+    if b - a <= WIN {
+        return [(a, b)]
+    }
+    let fr = dam.file.FR
+    let fa = std.num.max(std.f64.round((a + 1.0) / 0.04).to_i64(), 0).to_u64()
+    let fb = std.num.max(std.f64.round((b - 1.0) / 0.04).to_i64(), 0).to_u64()
+    let best = fa
+    let low = std.f64.INFINITY
+    let f = fa
+    while f < fb && (f + 1) * fr <= audio.len() {
+        let e = 0.0
+        for i in f * fr..(f + 1) * fr {
+            e = e + (audio[i] * audio[i]).to_f64()
+        }
+        if e < low {
+            low = e
+            best = f
+        }
+        f += 1
+    }
+    let c = best.to_f64() * 0.04 + 0.02
+    let out = windows(audio, a, c)
+    for w in windows(audio, c, b) {
+        out.push(w)
+    }
+    out
+}
+
+/// Words of both models that sound at the same time, in time order: each group's first and last time (s), and the
+/// indices of its words in `w1` and in `w2`.
+pub struct Group {
+    a: f64
+    b: f64
+    i1: Vec<u64>
+    i2: Vec<u64>
+}
+
+pub fn groups(w1: [SW], w2: [SW]) -> Vec<Group> {
+    // every word as (start, end, model, index), in order of start
+    let all: Vec<(f64, f64, u64, u64)> = []
+    for i in 0..w1.len() {
+        all.push((w1[i].s, std.num.max(w1[i].e, w1[i].s + 0.04), 1, i))
+    }
+    for i in 0..w2.len() {
+        all.push((w2[i].s, std.num.max(w2[i].e, w2[i].s + 0.04), 2, i))
+    }
+    // insertion sort (a stretch has a few words)
+    for i in 1..all.len() {
+        let j = i
+        while j > 0 && all[j - 1].0 > all[j].0 {
+            let t = all[j - 1]
+            all[j - 1] = all[j]
+            all[j] = t
+            j -= 1
+        }
+    }
+    let out: Vec<Group> = []
+    for (s, e, k, i) in all {
+        let open = !out.is_empty() && s < out[out.len() - 1].b
+        if !open {
+            out.push(Group { a: s, b: e, i1: [], i2: [] })
+        }
+        let l = out.len() - 1
+        if e > out[l].b {
+            out[l].b = e
+        }
+        if k == 1 { out[l].i1.push(i) } else { out[l].i2.push(i) }
+    }
+    out
+}
+
+priv fn pick(ws: [SW], ix: [u64]) -> Vec<SW> {
+    let out: Vec<SW> = []
+    for i in ix {
+        out.push(SW { w: ws[i].w.clone(), s: ws[i].s, e: ws[i].e, n: ws[i].n, lp: ws[i].lp })
+    }
+    out
+}
+
+/// Whether a group where both models wrote words keeps the second model's: the surer one, with IN_BIAS towards
+/// the second `inside` the stretch and OUT_BIAS against it beside the stretch.
+pub fn second_wins(inside: bool, t1: f32, t2: f32, bias: f32) -> bool {
+    t2 + bias + (if inside { IN_BIAS } else { -OUT_BIAS }) > t1
+}
+
+/// Whether a run of the second model's words where the first wrote none is kept: at least ALONE_SURE and
+/// ALONE_LETTERS letters and digits.
+pub fn run_wins(t2: f32, l2: u64, bias: f32) -> bool {
+    t2 + bias > ALONE_SURE && l2 >= ALONE_LETTERS
+}
+
+/// What a stretch [a, b] keeps: groups of words (`a`, `b`: their times) and whether they are the second model's
+/// (else the first model's words of the new decoding, taken in only where the transcript has none).
+pub struct Pick {
+    a: f64
+    b: f64
+    second: bool
+    words: Vec<SW>
+}
+
+priv fn long_word(ws: [SW]) -> bool {
+    for w in ws {
+        if w.e - w.s > LONGEST_WORD {
+            return true
+        }
+    }
+    false
+}
+
+/// The choice over a stretch [a, b] from both models' words `w1`, `w2` there (with EXT on each side), `taken` the
+/// transcript's words (start, end): each group (`groups`) where both wrote words by `second_wins`; where only the
+/// second wrote words inside the stretch, over no word of the transcript, by `run_wins` over the run of such groups
+/// and the groups it won next to them; a group of the second model's with a word longer than LONGEST_WORD never.
+/// The first model's groups inside are picked too (`second` false), only when some second model's words are. In
+/// time order.
+pub fn choose(w1: [SW], w2: [SW], a: f64, b: f64, taken: [(f64, f64)], bias: f32) -> Vec<Pick> {
+    let gs = groups(w1, w2)
+    // 0: nothing, 1: the second model's (won), 2: the second model's alone (by its run), 3: the first model's
+    let kind: Vec<u64> = Vec.filled(gs.len(), 0u64)
+    for k in 0..gs.len() {
+        let g = gs[k]
+        let inside = g.b > a - EDGE && g.a < b + EDGE
+        let g1 = pick(w1, g.i1)
+        let g2 = pick(w2, g.i2)
+        let (_, t1, _) = stats(g1)
+        let (n2, t2, _) = stats(g2)
+        if n2 > 0 && long_word(g2) {
+            continue
+        }
+        let over = false
+        for (s, e) in taken {
+            if s < g.b && e > g.a {
+                over = true
+            }
+        }
+        if g.i1.is_empty() {
+            // over a word of the transcript the new decoding of the first model left out, as if that word were
+            // OVER_SURE
+            if inside && !over {
+                kind[k] = 2
+            } else if over && second_wins(inside, OVER_SURE, t2, bias) {
+                kind[k] = 1
+            }
+        } else if n2 > 0 && second_wins(inside, t1, t2, bias) {
+            kind[k] = 1
+        } else if inside && n2 == 0 && t1 > NEW_SURE {
+            kind[k] = 3
+        }
+    }
+    // runs of second-model groups (1 and 2): the alone ones kept when the run's words pass run_wins
+    let k: u64 = 0
+    while k < gs.len() {
+        if kind[k] != 1 && kind[k] != 2 {
+            k += 1
+            continue
+        }
+        let e = k
+        while e < gs.len() && (kind[e] == 1 || kind[e] == 2) {
+            e += 1
+        }
+        let all: Vec<SW> = []
+        let alone: Vec<SW> = []
+        for q in k..e {
+            for w in pick(w2, gs[q].i2) {
+                if kind[q] == 2 {
+                    alone.push(SW { w: w.w.clone(), s: w.s, e: w.e, n: w.n, lp: w.lp })
+                }
+                all.push(SW { w: w.w.clone(), s: w.s, e: w.e, n: w.n, lp: w.lp })
+            }
+        }
+        let (_, ta, _) = stats(alone)
+        let (_, _, la) = stats(all)
+        if !run_wins(ta, la, bias) {
+            for q in k..e {
+                if kind[q] == 2 {
+                    kind[q] = 0
+                }
+            }
+        }
+        k = e
+    }
+    let second = false
+    for q in kind {
+        if q == 1 || q == 2 {
+            second = true
+        }
+    }
+    let out: Vec<Pick> = []
+    for q in 0..gs.len() {
+        let g = gs[q]
+        if kind[q] == 1 || kind[q] == 2 {
+            out.push(Pick { a: g.a, b: g.b, second: true, words: pick(w2, g.i2) })
+        } else if kind[q] == 3 && second {
+            out.push(Pick { a: g.a, b: g.b, second: false, words: pick(w1, g.i1) })
+        }
+    }
+    out
+}
+
+/// Whether the current words hold any in [a, b] (by their middle).
+priv fn has_words(ws: [dam.file.Word], a: f64, b: f64) -> bool {
+    for w in ws {
+        let mid = (w.start.to_f64() + w.end.to_f64()) / 2.0
+        if mid >= a && mid <= b {
+            return true
+        }
+    }
+    false
+}
+
+/// `ws` (the first model's transcript of `audio`, speech flags `vf`) with the second model's words where it is surer
+/// (see the namespace). Each stretch, in windows of at most WIN, is decoded by both models with EXT of audio on each
+/// side; their words are grouped by time (`groups`), and each group keeps the current words or takes the second
+/// model's (`second_wins`). Where the first model had written nothing inside a stretch and the second loses or wrote
+/// nothing, the first model's words of the new decoding are taken in.
+pub fn mix_words(m: dam.asr.Model, m2: dam.asr.Model, audio: [f32], lang: u64, lang2: u64, vf: [bool], move ws: Vec<dam.file.Word>, gpu: bool, bias: f32, mut tm: dam.asr.Times, mut log: Vec<Trace>) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let r = m.run()
+    let r2 = m2.run()
+    let ended = !ws.is_empty() && ends_sentence(ws[ws.len() - 1].text)
+    let cur = move ws
+    for sp in find_spans(cur, vf) {
+        for (a, b) in windows(audio, sp.a, sp.b) {
+            // the second model first: without words of its own in the stretch, nothing changes
+            let w2 = decode(m2, mut r2, audio, a - EXT, b + EXT, lang2, gpu, mut tm)
+            let any = false
+            for w in w2 {
+                if w.e > a - EDGE && w.s < b + EDGE {
+                    any = true
+                }
+            }
+            let w1: Vec<SW> = if any { decode(m, mut r, audio, a - EXT, b + EXT, lang, gpu, mut tm) } else { [] }
+            let (n1, t1, l1) = stats(w1)
+            let (n2, t2, l2) = stats(w2)
+            let took = false
+            if any {
+                // the transcript's words; a lone article stays, and the second model's words over it are its sound
+                let taken: Vec<(f64, f64)> = []
+                let arts: Vec<(f64, f64)> = []
+                for w in cur {
+                    if is_article(w.text) {
+                        arts.push((w.start.to_f64() - EDGE, w.end.to_f64() + EDGE))
+                    } else {
+                        taken.push((w.start.to_f64(), w.end.to_f64()))
+                    }
+                }
+                let w2k: Vec<SW> = []
+                for w in w2 {
+                    let on = false
+                    for (s, e) in arts {
+                        if w.s < e && w.e > s {
+                            on = true
+                        }
+                    }
+                    if !on {
+                        w2k.push(SW { w: w.w.clone(), s: w.s, e: w.e, n: w.n, lp: w.lp })
+                    }
+                }
+                for p in choose(w1, w2k, a, b, taken, bias) {
+                    if p.second {
+                        cur = splice(cur, p.a, p.b, p.words)
+                        took = true
+                    } else if !has_words(cur, p.a - NEW_CLEAR, p.b + NEW_CLEAR) {
+                        cur = splice(cur, p.a, p.b, p.words)
+                    }
+                }
+            }
+            log.push(Trace { a, b, empty: sp.empty, n1, t1, l1, n2, t2, l2, second: took, text1: join(w1), text2: join(w2), after: show(cur) })
+        }
+    }
+    r.close()
+    r2.close()
+    if ended && !cur.is_empty() && !ends_sentence(cur[cur.len() - 1].text) {
+        let l = cur.len() - 1
+        cur[l].text.push(".")
+    }
+    join_articles(mut cur)
+    cur
+}
+
+priv fn wd(t: str, a: f32, b: f32) -> dam.file.Word {
+    dam.file.Word { text: t.clone(), start: a, end: b }
+}
+
+test "the article alone" {
+    assert is_article("ال")
+    assert !is_article("الكتاب")
+}
+
+test "stretches: speech without words and the words after a lone article" {
+    // 0-1 s speech, 1-2.2 s speech without words, then a word
+    let vf: Vec<bool> = Vec.filled(100, false)
+    for f in 0..80 {
+        vf[f] = true
+    }
+    let ws: Vec<dam.file.Word> = [wd("وبعت", 0.1f32, 0.4f32), wd("ال", 0.6f32, 0.7f32), wd("الطريق", 2.2f32, 2.4f32), wd("groder", 2.5f32, 2.6f32)]
+    let sp = find_spans(ws, vf)
+    // the next word 1.5 s after a lone article: the speech up to it; a Latin word is no stretch
+    assert sp.len() == 1
+    assert sp[0].a > 0.69 && sp[0].a < 0.71 && sp[0].b > 2.19 && sp[0].b < 2.21 && sp[0].empty
+    // pure speech with words close together: nothing
+    let ws2: Vec<dam.file.Word> = [wd("قال", 0.0f32, 0.5f32), wd("إنه", 0.6f32, 1.1f32), wd("جاي", 1.2f32, 1.7f32), wd("بكرة", 1.8f32, 2.3f32), wd("الصبح", 2.4f32, 3.0f32), wd("بدري", 3.0f32, 3.2f32)]
+    assert find_spans(ws2, vf).is_empty()
+    // speech without words: 2.6 s makes a stretch, 1.5 s does not
+    let ws3: Vec<dam.file.Word> = [wd("قال", 0.0f32, 0.3f32), wd("بدري", 2.9f32, 3.2f32)]
+    let s3 = find_spans(ws3, vf)
+    assert s3.len() == 1 && s3[0].empty && s3[0].a > 0.29 && s3[0].b < 2.95
+    let ws4: Vec<dam.file.Word> = [wd("قال", 0.0f32, 0.3f32), wd("إنه", 1.8f32, 2.1f32), wd("بدري", 2.9f32, 3.2f32)]
+    assert find_spans(ws4, vf).is_empty()
+    // a lone article and the phrase after it, to the next pause
+    let ws5: Vec<dam.file.Word> = [wd("راجع", 0.0f32, 0.5f32), wd("ال", 0.6f32, 0.7f32), wd("بيرن", 1.0f32, 1.3f32), wd("ستيفنر", 1.5f32, 2.0f32), wd("عند", 2.5f32, 2.6f32)]
+    let s5 = find_spans(ws5, vf)
+    assert s5.len() == 1 && s5[0].a > 0.69 && s5[0].b > 1.99 && s5[0].b < 2.01
+    // ... not when the word after it is in Latin letters already
+    let ws6: Vec<dam.file.Word> = [wd("قبل", 0.0f32, 0.5f32), wd("ال", 0.6f32, 0.7f32), wd("AI", 1.0f32, 1.3f32)]
+    assert find_spans(ws6, vf).is_empty()
+}
+
+test "splice: the second model's words in the sentence, lower case, the sentence end kept" {
+    let ws: Vec<dam.file.Word> = [wd("راجع", 0.0f32, 0.5f32), wd("ال", 0.6f32, 0.7f32), wd("بيرن", 1.0f32, 1.3f32), wd("ستيفنر", 1.4f32, 2.0f32), wd("عند", 2.4f32, 2.6f32)]
+    let put: Vec<SW> = [SW { w: "Bearing", s: 1.0, e: 1.3, n: 2, lp: -0.2f32 }, SW { w: "Stiffener.", s: 1.4, e: 2.0, n: 3, lp: -0.3f32 }]
+    let out = splice(ws, 0.9, 2.1, put)
+    join_articles(mut out)
+    assert out.len() == 5
+    assert out[1].text == "الـ" && out[2].text == "bearing" && out[3].text == "stiffener" && out[4].text == "عند"
+    assert lower_first("PDF") == "PDF" && lower_first("I'll") == "I'll" && lower_first("Column") == "column"
+    assert lower_first("C72") == "C72" && lower_first("G4.") == "G4."
+    // the sentence end of the replaced word stays
+    let ws2: Vec<dam.file.Word> = [wd("شوف", 0.0f32, 0.5f32), wd("د.", 1.0f32, 1.1f32), wd("بكرة", 2.0f32, 2.5f32)]
+    let put2: Vec<SW> = [SW { w: "Phone", s: 0.9, e: 1.2, n: 1, lp: -0.1f32 }]
+    let o2 = splice(ws2, 0.8, 1.3, put2)
+    assert o2[1].text == "phone."
+}
+
+test "a stretch's audio: silence around it, frame 0's time" {
+    let audio: Vec<f32> = Vec.filled(16000 * 3, 1.0f32)
+    let (x, t0) = span_audio(audio, 1.0, 2.0)
+    assert x.len() == (LEAD + TAIL) * dam.file.FR + 16000
+    assert x[0] == 0.0f32 && x[LEAD * dam.file.FR] == 1.0f32
+    let want = 1.0 - LEAD.to_f64() * 0.04
+    assert t0 > want - 0.01 && t0 < want + 0.01
+}
+
+priv fn sw(w: str, s: f64, e: f64, lp: f32) -> SW {
+    SW { w: w.clone(), s, e, n: 1, lp }
+}
+
+test "codes in a stretch's words: one word of their tokens" {
+    let ws: Vec<SW> = [sw("column", 0.7, 1.0, -0.2f32), sw("C", 1.1, 1.2, -0.1f32), sw("twenty-seven.", 1.3, 1.9, -0.3f32)]
+    let c = codes_sw(ws)
+    assert c.len() == 2 && c[1].w == "C27." && c[1].n == 2 && c[1].s == 1.1 && c[1].e == 1.9
+}
+
+test "groups: words of both models that sound together" {
+    let w1: Vec<SW> = [sw("معتلي", 0.3, 0.7, -0.1f32), sw("رياف", 2.1, 2.3, -0.2f32)]
+    let w2: Vec<SW> = [sw("Ubatalie", 0.1, 0.7, -0.6f32), sw("marked", 1.4, 1.6, -0.3f32), sw("PDF", 1.9, 2.2, -0.1f32)]
+    let g = groups(w1, w2)
+    assert g.len() == 3
+    assert g[0].i1.len() == 1 && g[0].i2.len() == 1 && g[0].a == 0.1
+    assert g[1].i1.is_empty() && g[1].i2[0] == 1
+    assert g[2].i1[0] == 1 && g[2].i2[0] == 2 && g[2].b == 2.3
+}
+
+test "a group's choice: inside the stretch towards the second model, beside it against" {
+    assert second_wins(true, -0.15f32, -0.3f32, 0.0f32)
+    assert !second_wins(false, -0.15f32, -0.3f32, 0.0f32)
+    assert !second_wins(false, -0.14f32, -0.64f32, 0.0f32)
+    assert second_wins(false, -0.6f32, -0.1f32, 0.0f32)
+    assert run_wins(-0.28f32, 6, 0.0f32)
+    assert !run_wins(-0.1f32, 4, 0.0f32)
+    assert !run_wins(-0.7f32, 6, 0.0f32)
+}
+
+test "choose: runs of the second model's words inside, the first's words only beside them" {
+    // a gap at 1.0-1.9 s: the first model wrote a word beside it, the second a run inside it and a word over the
+    // first's beside it
+    let w1: Vec<SW> = [sw("معتلي", 0.3, 0.7, -0.1f32), sw("قارن", 1.2, 1.3, -0.1f32)]
+    let w2: Vec<SW> = [sw("Ubatalie", 0.1, 0.7, -0.6f32), sw("marked", 1.4, 1.6, -0.2f32), sw("up", 1.7, 1.75, -0.1f32)]
+    let p = choose(w1, w2, 1.0, 1.9, [], 0.0f32)
+    assert p.len() == 3
+    assert !p[0].second && p[0].words[0].w == "قارن" && p[1].words[0].w == "marked" && p[2].words[0].w == "up"
+    // over a word of the transcript, a word is taken when it is surer than OVER_SURE (with IN_BIAS)
+    let w7: Vec<SW> = [sw("marked", 1.4, 1.6, -0.5f32), sw("PDF", 1.7, 1.75, -0.3f32)]
+    let p7 = choose([], w7, 1.0, 1.9, [(1.35, 1.8)], 0.0f32)
+    assert p7.len() == 1 && p7[0].words[0].w == "PDF"
+    // a lone short word of the second model: nothing, and so none of the first's either
+    let w3: Vec<SW> = [sw("were", 1.4, 1.6, -0.2f32)]
+    assert choose(w1, w3, 1.0, 1.9, [], 0.0f32).is_empty()
+    let w4: Vec<SW> = [sw("welcome", 1.4, 1.6, -0.2f32), sw("home", 1.65, 1.8, -0.2f32)]
+    let p4 = choose(w1, w4, 1.0, 1.9, [], 0.0f32)
+    assert p4.len() == 3 && !p4[0].second && p4[0].words[0].w == "قارن"
+    // a short word alone next to a word the second model won counts with it
+    let w5: Vec<SW> = [sw("معلم", 1.0, 1.2, -0.4f32)]
+    let w6: Vec<SW> = [sw("Column", 1.05, 1.2, -0.1f32), sw("C72", 1.3, 1.5, -0.1f32)]
+    let p5 = choose(w5, w6, 1.0, 1.9, [], 0.0f32)
+    assert p5.len() == 2 && p5[1].words[0].w == "C72"
+}
+
+test "windows: a long stretch cut at its quietest frame" {
+    let audio: Vec<f32> = Vec.filled(16000 * 6, 0.5f32)
+    // quiet at 2.4 s
+    for i in 38400..39040 {
+        audio[i] = 0.0f32
+    }
+    let w = windows(audio, 0.0, 4.8)
+    assert w.len() == 2
+    let (a, b) = w[0]
+    assert a == 0.0 && b > 2.41 && b < 2.43
+    assert windows(audio, 1.0, 3.0).len() == 1
+}
+
+test "dbg groups" {
+    let w1: Vec<SW> = [sw("نعم", 2.36, 2.4, -0.4f32), sw("كالم", 2.68, 2.88, -0.37f32), sw("سي", 3.16, 3.2, -0.5f32)]
+    let w2: Vec<SW> = [sw("Column", 0.68, 1.0, -0.07f32), sw("C27.", 1.16, 1.68, -0.43f32)]
+    let g = groups(w1, w2)
+    assert g.len() == 5
+    assert g[1].a == 1.16 && g[1].i2.len() == 1 && g[1].i2[0] == 1
+}
