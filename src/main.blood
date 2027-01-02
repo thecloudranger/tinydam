@@ -845,10 +845,44 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     0
 }
 
+/// Threads of `live` in a build without a GPU (Android), unless BLOOD_THREADS says otherwise. Live decodes in short
+/// passes, and on the phones one thread was the fastest (live at real-time pace, real-time factor at 1/2/4/8
+/// threads: Galaxy Z Fold 8 0.18/0.26/0.23/0.23, Nothing Phone 3a Pro 0.36/0.45/0.84/0.91, on a 25 s clip). The Mac
+/// CPU keeps all its cores (0.14 at 1 thread, 0.10 at 8).
+const LIVE_THREADS: u32 = 1
+
+/// The thread count to set before the pool starts: LIVE_THREADS for `live` without a GPU when BLOOD_THREADS is not
+/// set, else none.
+priv fn live_threads(args: [str], no_gpu: bool, env_threads: Option<str>) -> Option<u32> {
+    if !no_gpu || env_threads.is_some() {
+        return .None
+    }
+    for a in args {
+        if !a.starts_with("--") {
+            return if a == "live" { .Some(LIVE_THREADS) } else { .None }
+        }
+    }
+    .None
+}
+
+test "live without a GPU runs on LIVE_THREADS threads unless BLOOD_THREADS is set; other commands and the Mac keep theirs" {
+    assert live_threads(["live", "ar.tzf", "--lang", "ar", "--wav", "x.wav"], true, .None) == .Some(LIVE_THREADS)
+    assert live_threads(["live", "ar.tzf", "--wav", "x.wav"], true, .Some("8")) == .None
+    assert live_threads(["transcribe", "ar.tzf", "x.wav", "--lang", "ar"], true, .None) == .None
+    assert live_threads(["live", "ar.tzf", "--cpu"], false, .None) == .None
+    assert live_threads([], true, .None) == .None
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
     try {
-        provide { dam.num.Libm } { provide { dam.gpu.Metal } { provide { dam.mic.Mic } { provide { dam.q8.Kern } { provide { std.tasks.PoolTasks } { run(args)? } } } } }
+        provide { dam.num.Libm } { provide { dam.gpu.Metal } { provide { dam.mic.Mic } { provide { dam.q8.Kern } {
+            // the pool reads BLOOD_THREADS once (on Android, when the program starts: it starts again with it set)
+            if live_threads(args, dam.gpu.cpu_by_default(), std.sys.Env.var("BLOOD_THREADS")) is .Some(n) {
+                dam.q8.Kern.threads(n)
+            }
+            provide { std.tasks.PoolTasks } { run(args)? }
+        } } } }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("tinydam: $path: $kind")

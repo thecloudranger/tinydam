@@ -21,12 +21,14 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #else
 #include <sys/auxv.h>
+#include <unistd.h>
 #endif
 #include <time.h>
 
@@ -89,6 +91,29 @@ double dam_q8_now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+#endif
+}
+
+// BLOOD_THREADS for the task pool (main: live without a GPU). On macOS the pool starts at its first use, so setting
+// the variable is enough; on Linux and Android it starts with the process, so the program starts again with the
+// variable set (the same arguments, from /proc/self/cmdline). If that fails the program goes on as it was.
+void dam_q8_threads(uint32_t n) {
+    char b[16];
+    snprintf(b, sizeof b, "%u", n);
+    setenv("BLOOD_THREADS", b, 1);
+#if !defined(__APPLE__)
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return;
+    static char cmd[1 << 16];
+    size_t len = fread(cmd, 1, sizeof cmd - 1, f);
+    fclose(f);
+    if (len == 0 || len == sizeof cmd - 1) return;
+    cmd[len] = 0;
+    static char *argv[1024];
+    size_t argc = 0;
+    for (size_t i = 0; i < len && argc + 1 < sizeof argv / sizeof argv[0]; i += strlen(cmd + i) + 1) argv[argc++] = cmd + i;
+    argv[argc] = NULL;
+    execv("/proc/self/exe", argv);
 #endif
 }
 
