@@ -214,7 +214,7 @@ $("go").addEventListener("click", () => running ? stop() : start());
 let pipWin = null;
 async function openPip() {
   if (pipWin) { pipWin.close(); return; }
-  const w = Math.min(900, Math.max(420, $("stage").offsetWidth)), h = Math.round(size * 1.5 * 3 + 40);
+  const w = Math.min(900, Math.max(420, $("stage").offsetWidth)), h = Math.max(240, Math.round(size * 1.6 * 3 + 60));
   let win = null;
   if ("documentPictureInPicture" in window) {
     try { win = await documentPictureInPicture.requestWindow({ width: w, height: h }); } catch (err) { console.warn("tinydam captions: PiP", err); }
