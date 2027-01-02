@@ -162,7 +162,7 @@ Before this schedule, `--cpu` on the Mac decoded the 120 s clip with a real-time
 
 ## Captions for a tab
 
-[captions.html](https://thecloudranger.github.io/tinydam/captions.html) shows live Arabic captions for the sound of another browser tab, such as a news stream. Press "Caption a tab", pick the tab and tick "Share tab audio". It needs Chrome or Edge on a computer.
+[captions.html](https://thecloudranger.github.io/tinydam/captions.html) shows live Arabic captions for the sound of another browser tab, such as a news stream. Press "Caption a tab", pick the tab and keep "Share with tab audio" switched on. It needs Chrome or Edge on a computer.
 
 The page shows the last three lines right to left. "Float the captions" moves them into a small window that stays on top of the video. "Save transcript" downloads the finished lines as a .txt file, each with its time of day. The tab's sound goes through the same live engine as the microphone and stays on the device.
 

@@ -4,7 +4,7 @@
 
 This page is a browser demo: pick a language, then record from the microphone or choose an audio or video file (ogg, opus, m4a, mp3, wav, mp4, mov, webm). The speech model downloads once from Hugging Face and the audio stays on the device. For files or batch work, use the command-line program.
 
-`captions.html` gives live Arabic captions for the sound of another browser tab, such as a news stream: press "Caption a tab", pick the tab and tick "Share tab audio". It needs Chrome or Edge on a computer. It shows the last lines right to left, can float them in a Picture-in-Picture window over the video, and saves the finished lines as a .txt file with their times. The tab's sound stays on the device.
+`captions.html` gives live Arabic captions for the sound of another browser tab, such as a news stream: press "Caption a tab", pick the tab and keep "Share with tab audio" switched on. It needs Chrome or Edge on a computer. It shows the last lines right to left, can float them in a Picture-in-Picture window over the video, and saves the finished lines as a .txt file with their times. The tab's sound stays on the device.
 
 ## Command line
 

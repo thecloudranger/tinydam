@@ -178,7 +178,7 @@ async function start() {
   try {
     // the picker first, while the press still counts as a user gesture
     if (TEST) { file = await openFileAudio(TEST, { mute: q.has("mute") }); stream = file.stream; }
-    else { status("Pick the tab and tick “Share tab audio”."); stream = await openTabAudio(); }
+    else { status("Pick the tab and keep “Share with tab audio” switched on."); stream = await openTabAudio(); }
     if (!loaded) { status("Loading the Arabic model…"); await getModel(); }
     perf.sent = []; perf.busy = 0; perf.audio = 0; perf.last = 0; perf.logged = 0;
     worker.postMessage({ type: "start", file: M.file, lang });
@@ -191,7 +191,7 @@ async function start() {
     status(TEST ? "Captioning the test audio." : "Captioning. Press Stop when you are done.");
   } catch (err) {
     stream?.getTracks().forEach(t => t.stop()); file?.close();
-    status(err.code === "no-audio" ? "No sound came with the tab. Press Caption a tab again, pick a tab and tick “Share tab audio”."
+    status(err.code === "no-audio" ? "No sound came with the tab. Press Caption a tab again, pick a tab and switch on “Share with tab audio”."
       : err.code === "denied" ? "Nothing was shared. Press Caption a tab to try again."
       : "The captions did not start: " + (err.message || err));
   } finally { starting = false; }
