@@ -135,7 +135,21 @@ From the microphone:
 tinydam live models/ar.tzf --lang ar --partials
 ```
 
-Live mode works with the Arabic and the English model. It prints each sentence once it is final. With `--partials` it also shows the words as they arrive. It uses beam 4, as TinyASR's live session does. `--wav FILE.wav` plays a file through it instead of the microphone.
+Live mode works with the Arabic and the English model. It prints each sentence once it is final. With `--partials` it also shows the words as they arrive. On the GPU it uses beam 4, as TinyASR's live session does. `--wav FILE.wav` plays a file through it instead of the microphone.
+
+With `--cpu`, and on Android, live mode decodes with greedy search, as `transcribe` does, and waits longer between passes as the sentence grows, so the passes decode at most about 6 times the audio. `--beam N` sets the beam on either. On Android it runs on one thread unless `BLOOD_THREADS` says otherwise, because one thread was the fastest on both phones.
+
+Live mode on a 25 s and a 120 s clip of Arabic speech, read at real-time pace (`--wav --sim --partials`). The real-time factor counts decoding time only. The last column is the time from the end of the audio to the last sentence's final text.
+
+| Device | Real-time factor, 25 s / 120 s | First partial | Last final |
+|---|---|---|---|
+| Mac, M1 Pro, `--cpu` | 0.10 / 0.09 | 0.67 / 0.69 s | 0.38 / 0.66 s |
+| Samsung Galaxy Z Fold 8, 1 thread | 0.18 / 0.18 | 0.67 / 0.68 s | 0.46 / 1.02 s |
+| Samsung Galaxy Z Fold 8, 8 threads | 0.23 / 0.21 | 0.71 / 0.70 s | 0.51 / 1.12 s |
+| Nothing Phone 3a Pro, 1 thread | 0.36 / 0.37 | 0.75 / 0.75 s | 0.61 / 1.77 s |
+| Nothing Phone 3a Pro, 8 threads | 0.91 / 0.83 | 0.91 / 0.96 s | 2.72 / 4.52 s |
+
+Before this schedule, `--cpu` on the Mac decoded the 120 s clip with a real-time factor of 0.69.
 
 ## Use it in your app
 
@@ -264,6 +278,25 @@ make test
 ```
 
 `web/` builds tinydam for the browser as WebAssembly, on one thread or several. See [web/README.md](web/README.md).
+
+### Android
+
+With the Android NDK installed:
+
+```sh
+make android       # build/android/tinydam, for arm64 phones
+make android-lib   # the library for apps: android/build/tinydam.aar
+make android-apk   # a demo app: android/build/tinydam-demo.apk
+```
+
+The Android program runs on the CPU. `live` reads a file with `--wav`, since it has no microphone. Copy it to the phone with the model and run it from `adb shell`:
+
+```sh
+adb push build/android/tinydam models/ar.tzf models/silero_vad.onnx /data/local/tmp/
+adb shell "cd /data/local/tmp && ./tinydam transcribe ar.tzf clip.wav --lang ar"
+```
+
+A 120 s Arabic clip took 4.8 s on the Samsung Galaxy Z Fold 8 with 8 threads, and 12.2 s on the Nothing Phone 3a Pro with 1 thread (14 to 16 s with 8). The demo app picks a file or records 20 s and shows the text right to left, with speaker labels if you want them. A 25 s clip took 0.8 s on the Fold and 0.9 s on the Nothing. See [android/README.md](android/README.md).
 
 To make the 16-bit speaker model yourself, download `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` from sherpa-onnx's [speaker recognition models](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models) and run:
 
