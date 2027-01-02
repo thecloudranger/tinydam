@@ -48,3 +48,13 @@ With `--spk-model models/campplus-16k-common-advanced.campp16 --speakers auto` t
 `cmp-spk.mjs agree` gives the share of speech time two runs label alike.
 
 Live mode holds the page clock at 0 unless `--real-clock`, so live results do not depend on the machine's speed.
+
+## English words (not on the page yet)
+
+The engine exports what `--mix-words` needs: `dam_web_mix_load(h, bytes, lang, err)` loads the English model into
+the Arabic engine `h`, `dam_web_mix_set(h, on)` turns it on, and after the last `dam_web_file_next`,
+`dam_web_file_mix(h)` returns all the file's words again with the English ones in (0 when off). The page does not use
+them yet. It would need a switch in `site/app.js`, the English model downloaded (32 MB) even when the Arabic one is the
+only one in use, a second copy of it in the Arabic engine's memory (the English engine's copy cannot be shared), the
+worker replacing the committed words with the `dam_web_file_mix` result, a harness check against
+`tinydam transcribe --mix-words` with `TINYDAM_KERNEL=wasm`, and a new service-worker cache name.
