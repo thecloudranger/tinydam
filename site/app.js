@@ -77,17 +77,20 @@ const get = f => fetch(f).then(r => { if (!r.ok) throw new Error(`${f}: ${r.stat
 
 // ---- cross-origin isolation for the threaded build ----
 // GitHub Pages cannot send COOP/COEP headers, so sw.js adds them. On the first visit the page is not yet under the
-// service worker: register it and reload once. If the page is still not isolated after that, use one thread.
+// service worker (or a hard reload skipped it): register it and reload, up to twice per tab. If the page is still
+// not isolated after that, use one thread.
 async function isolate() {
-  if (self.crossOriginIsolated) { try { sessionStorage.removeItem("tinydam.coi"); } catch {} return; }
+  const KEY = "tinydam.coi.tries";
+  if (self.crossOriginIsolated) { try { sessionStorage.removeItem(KEY); } catch {} return; }
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
   try {
     await navigator.serviceWorker.register("sw.js");
-    if (sessionStorage.getItem("tinydam.coi") === "1") return;  // tried once: stay on one thread
+    const tries = Number(sessionStorage.getItem(KEY) || 0);
+    if (tries >= 2) return;  // tried twice: stay on one thread
     await navigator.serviceWorker.ready;
-    sessionStorage.setItem("tinydam.coi", "1");
+    sessionStorage.setItem(KEY, String(tries + 1));
     location.reload();
-    await new Promise(() => {});
+    await new Promise(r => setTimeout(r, 5000));  // if the reload never happens, go on with one thread
   } catch {}
 }
 
