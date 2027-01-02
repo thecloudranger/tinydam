@@ -1,0 +1,20 @@
+/* The caption view (cap/view.js). Dark by default; .light for a light box. --cap-size sets the letter size. */
+.capview {
+  --cap-size: 34px; --cap-bg: #07050c; --cap-text: #f4f1e6; --cap-old: #b9b3a6; --cap-live: #fbe6e9;
+  display: flex; flex-direction: column; justify-content: flex-end; gap: .28em; overflow: hidden;
+  background: var(--cap-bg); color: var(--cap-text); padding: .5em .7em;
+  font-family: "Plex Arabic", Inter, system-ui, sans-serif; font-size: var(--cap-size); line-height: 1.5; font-weight: 600;
+  text-align: right; unicode-bidi: isolate; overflow-wrap: anywhere;
+  position: relative;
+}
+/* a line cut off at the top fades out */
+.capview::before { content: ""; position: absolute; z-index: 1; top: 0; left: 0; right: 0; height: .9em; background: linear-gradient(var(--cap-bg), transparent); pointer-events: none; }
+.capview.light { --cap-bg: #f4f1e6; --cap-text: #1c1d1f; --cap-old: #6b655c; --cap-live: #6e0a1a; }
+.capview .line { margin: 0; unicode-bidi: plaintext; transition: color .4s, opacity .4s, font-size .3s; }
+.capview .line.live { color: var(--cap-live); }
+.capview .line.done { color: var(--cap-text); }
+.capview .line.old { color: var(--cap-old); opacity: .72; font-size: .86em; }
+.capview .line.rise { animation: caprise .28s ease-out; }
+.capview .capempty { margin: 0; color: var(--cap-old); font-size: .6em; font-weight: 500; }
+@keyframes caprise { from { opacity: 0; transform: translateY(.35em); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .capview .line { transition: none; animation: none; } }

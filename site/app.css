@@ -203,3 +203,4 @@ kbd { font: 12px var(--sans); border: 1px solid var(--line); border-bottom-width
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 .meta:empty { display: none; }
+.also { margin: 14px 0 0; text-align: center; font-size: 15px; }

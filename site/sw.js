@@ -5,8 +5,8 @@
 //    which COEP require-corp allows.
 // 2. An offline copy of the page and engine: network first, the cached copy when offline. The speech and speaker
 //    models are cached by app.js (Cache Storage), so models/ is passed through here.
-const SHELL = "tinydam-shell-v2";
-const FILES = ["./", "index.html", "app.css", "app.js", "engine/tinydam-worker.js", "engine/helper.js",
+const SHELL = "tinydam-shell-v3";
+const FILES = ["./", "index.html", "app.css", "app.js", "captions.html", "captions.css", "captions.js", "cap/audio.js", "cap/view.js", "cap/view.css", "engine/tinydam-worker.js", "engine/helper.js",
   "engine/tinydam.wasm", "engine/tinydam-mt.wasm", "brand/logo-dark.png", "brand/favicon-32.png", "brand/apple-touch-icon.png",
   "fonts/plex-arabic-arabic-400.woff2", "fonts/plex-arabic-arabic-500.woff2", "fonts/plex-arabic-arabic-600.woff2", "fonts/plex-arabic-arabic-700.woff2"];
 const MODELS = new URL("models/", self.registration.scope).pathname;

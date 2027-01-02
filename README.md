@@ -21,6 +21,7 @@
   <a href="#arabic-and-english-in-one-recording">Arabic + English</a> ·
   <a href="#speakers">Speakers</a> ·
   <a href="#live">Live</a> ·
+  <a href="#captions-for-a-tab">Tab captions</a> ·
   <a href="#use-it-in-your-app">In your app</a> ·
   <a href="#results">Results</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -158,6 +159,14 @@ Live mode on a 25 s and a 120 s clip of Arabic speech, read at real-time pace (`
 | Nothing Phone 3a Pro, 8 threads | 0.91 / 0.83 | 0.91 / 0.96 s | 2.72 / 4.52 s |
 
 Before this schedule, `--cpu` on the Mac decoded the 120 s clip with a real-time factor of 0.69.
+
+## Captions for a tab
+
+[captions.html](https://thecloudranger.github.io/tinydam/captions.html) shows live Arabic captions for the sound of another browser tab, such as a news stream. Press "Caption a tab", pick the tab and tick "Share tab audio". It needs Chrome or Edge on a computer.
+
+The page shows the last three lines right to left. "Float the captions" moves them into a small window that stays on top of the video. "Save transcript" downloads the finished lines as a .txt file, each with its time of day. The tab's sound goes through the same live engine as the microphone and stays on the device.
+
+The code is in two small modules with no page globals: `site/cap/audio.js` gets the audio (a shared tab, or a file played in real time) and resamples it to 16 kHz, and `site/cap/view.js` draws the lines and keeps the transcript. `captions.html?src=clip.wav&mute` plays a file through the same path, for tests.
 
 ## Use it in your app
 
