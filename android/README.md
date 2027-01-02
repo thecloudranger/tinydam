@@ -10,7 +10,7 @@ bridge and a Kotlin wrapper, packed as an `.aar`. Outputs go to `android/build/`
 | `jni/dam_jni.c` | the natives of `dev.tinydam.TinyDam` (C11) |
 | `kotlin/.../TinyDam.kt` | `TinyDam.open(modelDir)`, `transcribe(ShortArray, sampleRate, speakers)`, `loadSpeakers(path)`, `streamBegin(speakers)`, `close()`; a `Result` has `words` (each with its `speaker`), `turns` and `speakerMillis` |
 | `test/HostTest.kt` | the same wrapper on the Mac JVM, against `bin/tinydam transcribe --cpu` (with `--speakers=SPK.campp16 --speakers-expected=TEXT`, against `--speakers auto`) |
-| `demo/` | one-screen demo app: pick audio or record 10 s, Arabic text right to left, Speakers Off / Auto / 2 / 3, Copy, time taken |
+| `demo/` | one-screen demo app: pick audio or record 20 s, Arabic text right to left, Speakers Off / Auto / 2 / 3, Copy, time taken |
 
 ```sh
 make android-host HOST_WAV=clip.wav HOST_EXPECTED=clip.txt   # clip.txt: bin/tinydam transcribe ... --lang ar --cpu
@@ -39,7 +39,7 @@ adb push campplus-16k-common-advanced.campp16 $D/
 
 The screen: **Pick audio** (the system picker; a 16-bit PCM WAV is read directly, anything else Android decodes,
 e.g. m4a/AAC or mp3, goes through MediaExtractor + MediaCodec; stereo is averaged, other rates are resampled by the
-engine), **Record 10 s** (16 kHz mono), the Arabic text, right to left and selectable, with **Copy**, and "25 s of
+engine), **Record 20 s** (16 kHz mono), the Arabic text, right to left and selectable, with **Copy**, and "25 s of
 audio in X s". **Speakers** (Off, Auto, 2, 3) loads the speaker model the first time it is on and shows the text in
 turns, "المتحدث ١: ...", each label in its own colour; Copy keeps the labels, and the timing line adds the speaker
 pass ("speakers 2.1 s (2)"). The screen stays on while the app is open; the engine runs off the UI thread.
