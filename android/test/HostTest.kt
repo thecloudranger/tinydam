@@ -1,10 +1,13 @@
 // Host test of the Android library on the Mac JVM (android/build.sh host-test): the same Kotlin wrapper and JNI
 // bridge as the APK, over the engine built as a macOS cdylib.
 //   HostTest MODEL_DIR FILE.wav [EXPECTED.txt] [--stream] [--speakers=SPK.campp16 [--speakers-expected=TEXT]]
+//            [--english=en-es-it-pt.tzf]
 // Prints the text and the time taken; with EXPECTED.txt (the output of `bin/tinydam transcribe`), fails unless the
 // text is the same. With --speakers: the words labelled too (auto count), printed in turns as `tinydam transcribe
 // --speakers auto` prints them; with --speakers-expected (that output, `--cpu`), fails unless they are the same. With
-// --stream and --speakers the live session labels its commits and its finish has the final labels.
+// --stream and --speakers the live session labels its commits and its finish has the final labels. With --english the
+// English words are on (EXPECTED.txt then from `bin/tinydam transcribe --cpu --mix-words en-es-it-pt.tzf:en`), and
+// the same recording is transcribed again with them off.
 import dev.tinydam.TinyDam
 import java.io.File
 import java.nio.ByteBuffer
@@ -76,11 +79,20 @@ fun main(args: Array<String>) {
     TinyDam.open(pos[0]).use { asr ->
         val tLoad = (System.nanoTime() - t0) / 1_000_000
         val spkModel = flag(args, "speakers")
+        val english = flag(args, "english")
+        if (english != null) asr.loadEnglish(english)
         val r = if (spkModel == null) asr.transcribe(wav.pcm, wav.rate) else {
             asr.loadSpeakers(spkModel)
             asr.transcribe(wav.pcm, wav.rate, TinyDam.SPEAKERS_AUTO)
         }
         println("text: ${r.text}")
+        if (english != null) {
+            println("english words: ${r.englishMillis} ms")
+            asr.setEnglish(false)
+            val off = asr.transcribe(wav.pcm, wav.rate)
+            println("text without: ${off.text}")
+            asr.setEnglish(true)
+        }
         println("words: ${r.words.size}, first ${r.words.firstOrNull()}, last ${r.words.lastOrNull()}")
         println("load $tLoad ms, transcribe ${r.millis} ms, audio ${"%.2f".format(secs)} s, RTF ${"%.3f".format(r.millis / 1000.0 / secs)}")
         var ok = r.words.isNotEmpty() && r.words.all { it.end >= it.start } &&

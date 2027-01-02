@@ -646,11 +646,15 @@ priv fn has_words(ws: [dam.file.Word], a: f64, b: f64) -> bool {
 /// model's (`second_wins`). Where the first model had written nothing inside a stretch and the second loses or wrote
 /// nothing, the first model's words of the new decoding are taken in.
 pub fn mix_words(m: dam.asr.Model, m2: dam.asr.Model, audio: [f32], lang: u64, lang2: u64, vf: [bool], move ws: Vec<dam.file.Word>, gpu: bool, bias: f32, mut tm: dam.asr.Times, mut log: Vec<Trace>) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let spans = find_spans(ws, vf)
+    if spans.is_empty() {
+        return move ws
+    }
     let r = m.run()
     let r2 = m2.run()
     let ended = !ws.is_empty() && ends_sentence(ws[ws.len() - 1].text)
     let cur = move ws
-    for sp in find_spans(cur, vf) {
+    for sp in spans {
         for (a, b) in windows(audio, sp.a, sp.b) {
             // the second model first: without words of its own in the stretch, nothing changes
             let w2 = decode(m2, mut r2, audio, a - EXT, b + EXT, lang2, gpu, mut tm)

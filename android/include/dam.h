@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define DAM_ABI_VERSION 2
+#define DAM_ABI_VERSION 3
 
 typedef struct dam_engine dam_engine;
 
@@ -78,6 +78,16 @@ double dam_speakers_ms(dam_engine *h);
  * event then has a provisional "speaker", and the finish events end with {"type":"speakers","labels":[..]}, the
  * final speaker of every committed word. 0, or -1. */
 int dam_stream_speakers(dam_engine *h, int speakers);
+
+/* English words inside Arabic sentences (ABI 3), as `tinydam transcribe --mix-words`: load the second model from
+ * path (en-es-it-pt.tzf, 37 MB, from TinyASR's models) with its language ("en"), once. 0, and on from then on, or -1
+ * with the reason in dam_error. Off until it is loaded. The Arabic text stays as it is where the Arabic model
+ * heard no other language; the stretches where it likely missed words are decoded again by both models. */
+int dam_mix_load(dam_engine *h, const char *path, const char *lang);
+/* Turn it off (0) or on again (1) for the next transcriptions: 0, or -1 (on without dam_mix_load). */
+int dam_mix_enable(dam_engine *h, int on);
+/* The time the English words took in the last transcription, in milliseconds (0 when off). */
+double dam_mix_ms(dam_engine *h);
 
 /* The reason for the engine's last failure ("" when none). */
 const char *dam_error(dam_engine *h);

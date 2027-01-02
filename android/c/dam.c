@@ -41,6 +41,8 @@ struct dam_engine {
     size_t nturns;
     double spk_ms;
     int spk_loaded;
+    double mix_ms;
+    int mix_on;
     /* the last events (live) */
     char *events;
     int live;
@@ -140,6 +142,7 @@ static void clear_result(dam_engine *e) {
     e->turns = NULL;
     e->nturns = 0;
     e->spk_ms = 0;
+    e->mix_ms = 0;
     e->text = NULL;
     e->json = NULL;
 }
@@ -386,6 +389,50 @@ int dam_speakers_load(dam_engine *e, const char *path) {
     return 0;
 }
 
+int dam_mix_load(dam_engine *e, const char *path, const char *lang) {
+    if (!e) return -1;
+    enter();
+    e->err[0] = 0;
+    size_t n = 0;
+    unsigned char *m = path ? read_file(path, &n) : NULL;
+    if (!m) {
+        put_err(e->err, ERR_LEN, "cannot read ", path ? path : "(no path)");
+        return -1;
+    }
+    uint64_t b = dam_web_bytes_new(n);
+    int ok = b && !trapped(e->err, ERR_LEN);
+    for (size_t o = 0; ok && o < n; o += PIECE) {
+        size_t k = n - o < PIECE ? n - o : PIECE;
+        ok = dam_web_bytes_put(b, m + o, k) && !trapped(e->err, ERR_LEN);
+    }
+    free(m);
+    const char *l = lang ? lang : "en";
+    char why[ERR_LEN] = {0};
+    if (ok && (!dam_web_mix_load(e->h, b, (const uint8_t *)l, strlen(l), (uint8_t *)why, sizeof why) ||
+               trapped(e->err, ERR_LEN)))
+        ok = 0;
+    if (!ok) {
+        if (!e->err[0]) put_err(e->err, ERR_LEN, why[0] ? why : "could not load the second model", NULL);
+        return -1;
+    }
+    e->mix_on = 1;
+    return 0;
+}
+
+int dam_mix_enable(dam_engine *e, int on) {
+    if (!e) return -1;
+    enter();
+    e->err[0] = 0;
+    if (!dam_web_mix_set(e->h, on ? 1 : 0) || trapped(e->err, ERR_LEN)) {
+        if (!e->err[0]) put_err(e->err, ERR_LEN, "no second model (dam_mix_load)", NULL);
+        return -1;
+    }
+    e->mix_on = on ? 1 : 0;
+    return 0;
+}
+
+double dam_mix_ms(dam_engine *e) { return e ? e->mix_ms : 0; }
+
 /* The numbers of the JSON array that follows key in j (nested arrays flattened) into a new array; *n their count. */
 static long *numbers_after(const char *j, const char *key, size_t *n) {
     *n = 0;
@@ -530,6 +577,22 @@ int dam_transcribe_pcm16_speakers(dam_engine *e, const int16_t *samples, size_t 
     if (ok) {
         acc[len++] = ']';
         acc[len] = 0;
+    }
+    /* English words: all the words again */
+    if (ok && e->mix_on) {
+        double t0 = now_ms();
+        uint32_t k = dam_web_file_mix(e->h);
+        e->mix_ms = now_ms() - t0;
+        if (trapped(e->err, ERR_LEN)) ok = 0;
+        else if (k) {
+            char *j = read_json(e, k);
+            if (!j) ok = 0;
+            else {
+                free(acc);
+                acc = j;
+                len = strlen(j);
+            }
+        }
     }
     /* the speakers: one label per word the file gave */
     long *labels = NULL;

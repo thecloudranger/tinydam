@@ -30,6 +30,7 @@ class TinyDam private constructor(private val worker: ExecutorService, private v
         val millis: Long,
         val turns: List<Turn> = emptyList(),
         val speakerMillis: Long = 0,
+        val englishMillis: Long = 0,
     )
 
     /**
@@ -37,6 +38,16 @@ class TinyDam private constructor(private val worker: ExecutorService, private v
      * [transcribe] or [streamBegin] with speakers on. Throws IllegalStateException with the reason if it cannot.
      */
     fun loadSpeakers(path: String) = onWorker { nativeLoadSpeakers(live(), path) }
+
+    /**
+     * English words inside Arabic sentences, as `tinydam transcribe --mix-words`: load the second model
+     * (en-es-it-pt.tzf, 37 MB) from [path], with its language [lang], once; on from then on. The Arabic text stays as
+     * it is where the Arabic model heard no other language. Throws IllegalStateException with the reason if it cannot.
+     */
+    fun loadEnglish(path: String, lang: String = "en") = onWorker { nativeLoadMix(live(), path, lang) }
+
+    /** English words off or on again for the next [transcribe] calls (on needs [loadEnglish]). */
+    fun setEnglish(on: Boolean) = onWorker { nativeMixEnable(live(), on) }
 
     /**
      * Transcribe a whole recording: mono 16-bit samples at [sampleRate] (16000 best; others are resampled).
@@ -56,7 +67,10 @@ class TinyDam private constructor(private val worker: ExecutorService, private v
         val words = ws.indices.map { Word(ws[it], ts[2 * it], ts[2 * it + 1], sp.getOrElse(it) { 0 }) }
         val tr = nativeTurns(handle)
         val turns = (0 until tr.size / 3).map { Turn(tr[3 * it], tr[3 * it + 1], tr[3 * it + 2].toInt()) }
-        Result(text, words, (System.nanoTime() - t0) / 1_000_000, turns, nativeSpeakersMs(handle).toLong())
+        Result(
+            text, words, (System.nanoTime() - t0) / 1_000_000, turns, nativeSpeakersMs(handle).toLong(),
+            nativeMixMs(handle).toLong(),
+        )
     }
 
     /** The last transcription's words as the engine's JSON ([{"text","start","end"}, ...]). */
@@ -104,7 +118,7 @@ class TinyDam private constructor(private val worker: ExecutorService, private v
             System.loadLibrary("tinydam_jni")
         }
 
-        /** The engine's version and ABI, e.g. "tinydam 0.1.0 abi 2". */
+        /** The engine's version and ABI, e.g. "tinydam 0.1.0 abi 3". */
         @JvmStatic
         fun version(): String = nativeVersion()
 
@@ -139,6 +153,9 @@ class TinyDam private constructor(private val worker: ExecutorService, private v
         @JvmStatic private external fun nativeWords(h: Long): Array<String>
         @JvmStatic private external fun nativeTimes(h: Long): FloatArray
         @JvmStatic private external fun nativeWordsJson(h: Long): String
+        @JvmStatic private external fun nativeLoadMix(h: Long, path: String, lang: String)
+        @JvmStatic private external fun nativeMixEnable(h: Long, on: Boolean)
+        @JvmStatic private external fun nativeMixMs(h: Long): Double
         @JvmStatic private external fun nativeStreamBegin(h: Long, speakers: Int)
         @JvmStatic private external fun nativeStreamFeed(h: Long, pcm: ShortArray): String
         @JvmStatic private external fun nativeStreamFinish(h: Long): String

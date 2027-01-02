@@ -40,6 +40,11 @@ pub struct Engine {
     lv: Vec<dam.speakers.live.Live>
     saudio: Vec<f32>
     swords: Vec<dam.file.Word>
+    /// the second model for English words inside Arabic sentences (dam.mixw), once loaded, its language, and
+    /// whether it is on
+    mix: Vec<dam.asr.Model>
+    mix_lang: u64
+    mix_on: bool
 }
 
 // ------------------------------------------------------------------------------------------------ JSON
@@ -242,7 +247,7 @@ priv fn load_engine(move bytes: Vec<u8>, vad: [u8], mut err: [u8]) -> u64 needs 
             return 0
         }
     }
-    let e = Engine { model: m, vad: v, sess: [], file: [], pcm: [], out: [], sp: [], lv: [], saudio: [], swords: [] }
+    let e = Engine { model: m, vad: v, sess: [], file: [], pcm: [], out: [], sp: [], lv: [], saudio: [], swords: [], mix: [], mix_lang: 0, mix_on: false }
     match std.hot.try_box_new(move e) {
         .Ok(h) => h,
         .Err(_) => {
@@ -536,6 +541,88 @@ pub fn web_file_free(h: u64) {
     let _ = std.hot.try_with_box_mut(h, { mut e: Engine =>
         e.file.clear()
     })
+}
+
+// ------------------------------------------------------------------------------------------------ English words
+
+/// The second model for `dam_web_file_mix` (a handle from `dam_web_bytes_new`, used up; en-es-it-pt.tzf) and its
+/// language (`en`): 1 and on, or 0 with the reason in err.
+@export("dam_web_mix_load")
+pub fn web_mix_load(h: u64, bytes: u64, lang: [u8], mut err: [u8]) -> i32 {
+    let .Some(b) = std.hot.try_box_into_inner<Vec<u8>>(bytes) else {
+        put_err(mut err, "no model bytes")
+        return 0
+    }
+    let mv: Vec<dam.asr.Model> = []
+    provide { dam.q8.Kern, dam.gpu.Metal } {
+        let m = dam.asr.load_with(move b, true, false, true) catch {
+            dam.tzf.BadModel { what } => {
+                put_err(mut err, "second model: $what")
+                return 0
+            }
+        }
+        mv.push(m)
+    }
+    let k = mv[0].lang(text_of(lang)) catch {
+        dam.asr.BadLang { what } => {
+            put_err(mut err, what)
+            return 0
+        }
+    }
+    let ok = std.hot.try_with_box_mut(h, { mut e: Engine =>
+        e.mix = std.mem.take(mut mv)
+        e.mix_lang = k
+        e.mix_on = true
+        1i32
+    }) ?? 0
+    if ok == 0 {
+        put_err(mut err, "no such engine")
+    }
+    ok
+}
+
+/// English words on (1) or off (0) for the next files: 1, or 0 (no second model loaded, to turn on).
+@export("dam_web_mix_set")
+pub fn web_mix_set(h: u64, on: i32) -> i32 {
+    std.hot.try_with_box_mut(h, { mut e: Engine =>
+        if on != 0 && e.mix.is_empty() {
+            return 0i32
+        }
+        e.mix_on = on != 0
+        1i32
+    }) ?? 0
+}
+
+/// After `dam_web_file_next` has given all the file's words: with English words on, the file's words again with
+/// the second model's words where it is surer (dam.mixw, as `tinydam transcribe --mix-words`), and letter and
+/// number codes (dam.codes). The byte count of all the words' JSON (an array), or 0 when off. The file's words
+/// (for `dam_web_file_speakers`) are these from then on.
+@export("dam_web_file_mix")
+pub fn web_file_mix(h: u64) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(h) else {
+        return 0
+    }
+    let n: u32 = 0
+    if e.mix_on && !e.mix.is_empty() && !e.file.is_empty() {
+        provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+            provide { std.tasks.PoolTasks } {
+                let f = e.file.pop() catch {
+                    std.NotFound { .. } => FileRun { lang: 0, li: e.model.langs[0].clone(), x: [], vf: [], st: dam.file.State.new(), at: 0, done: true, n0: 0, words: [] }
+                }
+                let tm = dam.asr.Times.new()
+                let trace: Vec<dam.mixw.Trace> = []
+                let ws = std.mem.take(mut f.words)
+                let mixed = dam.mixw.mix_words(e.model, e.mix[0], f.x, f.lang, e.mix_lang, f.vf, move ws, false, 0.0f32, mut tm, mut trace)
+                f.words = dam.codes.fix(mixed)
+                e.out = []
+                put_words(mut e.out, f.words)
+                n = e.out.len().to_u32()
+                e.file.push(move f)
+            }
+        }
+    }
+    let _ = std.hot.try_box_put(h, move e)
+    n
 }
 
 // ------------------------------------------------------------------------------------------------ speakers

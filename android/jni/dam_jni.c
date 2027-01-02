@@ -173,6 +173,38 @@ JNIEXPORT jdouble JNICALL FN(nativeSpeakersMs)(JNIEnv *env, jclass cls, jlong h)
     return dam_speakers_ms(eng(h));
 }
 
+JNIEXPORT void JNICALL FN(nativeLoadMix)(JNIEnv *env, jclass cls, jlong h, jstring path, jstring lang) {
+    (void)cls;
+    dam_engine *e = eng(h);
+    if (!e || !path || !lang) {
+        throw_state(env, "closed engine, no path or no language");
+        return;
+    }
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return;
+    const char *l = (*env)->GetStringUTFChars(env, lang, NULL);
+    if (!l) {
+        (*env)->ReleaseStringUTFChars(env, path, p);
+        return;
+    }
+    int r = dam_mix_load(e, p, l);
+    (*env)->ReleaseStringUTFChars(env, lang, l);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    if (r != 0) throw_state(env, dam_error(e));
+}
+
+JNIEXPORT void JNICALL FN(nativeMixEnable)(JNIEnv *env, jclass cls, jlong h, jboolean on) {
+    (void)cls;
+    dam_engine *e = eng(h);
+    if (!e || dam_mix_enable(e, on ? 1 : 0) != 0) throw_state(env, e ? dam_error(e) : "closed engine");
+}
+
+JNIEXPORT jdouble JNICALL FN(nativeMixMs)(JNIEnv *env, jclass cls, jlong h) {
+    (void)env;
+    (void)cls;
+    return dam_mix_ms(eng(h));
+}
+
 JNIEXPORT jstring JNICALL FN(nativeWordsJson)(JNIEnv *env, jclass cls, jlong h) {
     (void)cls;
     return str(env, dam_words_json(eng(h)));
