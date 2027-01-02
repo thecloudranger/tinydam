@@ -40,12 +40,12 @@ import java.util.concurrent.Executors
 
 /**
  * One screen: pick an audio file or record 20 s, see the Arabic text (right to left) and the time taken, with
- * speaker labels when Speakers is on.
+ * speaker labels when Speakers is on, and English words inside the Arabic when English words is on.
  *
- * The model folder (ar.tzf, silero_vad.onnx, and for speakers campplus-16k-common-advanced.campp16) is pushed with
- * adb into getExternalFilesDir(null)/model (android/README.md). For tests without taps:
- * `am start -n <pkg>/.MainActivity --es wav <path> [--es speakers auto|2|off]` transcribes that file and logs the
- * text, the turns and the timing under the tag DamDemo.
+ * The model folder (ar.tzf, silero_vad.onnx, for speakers campplus-16k-common-advanced.campp16, for English words
+ * en-es-it-pt.tzf) is pushed with adb into getExternalFilesDir(null)/model (android/README.md). For tests without
+ * taps: `am start -n <pkg>/.MainActivity --es wav <path> [--es speakers auto|2|off] [--es english on|off]`
+ * transcribes that file and logs the text, the turns and the timing under the tag DamDemo.
  */
 class MainActivity : Activity() {
     private val bg = Executors.newSingleThreadExecutor()
@@ -53,16 +53,21 @@ class MainActivity : Activity() {
     /** TinyDam.SPEAKERS_OFF, SPEAKERS_AUTO or a count */
     @Volatile private var speakers = TinyDam.SPEAKERS_OFF
     private var spkLoaded = false
+    @Volatile private var english = false
+    @Volatile private var snap: String? = null
+    private var enLoaded = false
     @Volatile private var last: Pair<ShortArray, Int>? = null
     private lateinit var status: TextView
     private lateinit var timing: TextView
     private lateinit var out: TextView
     private lateinit var copy: Button
     private lateinit var spkButtons: List<Pair<Button, Int>>
+    private lateinit var enButtons: List<Pair<Button, Boolean>>
     private lateinit var actions: List<Button>
 
     private val modelDir: File get() = File(getExternalFilesDir(null), "model")
     private val spkModel: File get() = File(modelDir, SPK_MODEL)
+    private val enModel: File get() = File(modelDir, EN_MODEL)
 
     private fun dp(v: Int) =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -81,6 +86,48 @@ class MainActivity : Activity() {
         background = box(fill, LINE)
         stateListAnimator = null
         setPadding(dp(12), dp(12), dp(12), dp(12))
+    }
+
+    /** The text view: Arabic, right to left, the paragraph starting at the right, in the system's Arabic font. */
+    private fun textView() = TextView(this).apply {
+        textSize = 22f
+        setTextColor(CREAM)
+        setHintTextColor(FAINT)
+        setLineSpacing(0f, 1.3f)
+        setTextIsSelectable(true)
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        textDirection = View.TEXT_DIRECTION_RTL
+        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        gravity = Gravity.START or Gravity.TOP
+        textLocale = java.util.Locale("ar")
+        background = box(SURFACE, LINE)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        minHeight = dp(160)
+        hint = "يظهر النص هنا."
+    }
+
+    /**
+     * The text as the text view draws it, into files/<name>.png, 1080 px wide (`--es snap <name>`: a look at the
+     * layout, right to left with Latin words inside, without the screen).
+     */
+    private fun snapshot(text: CharSequence, line: String, name: String) {
+        val v = textView().apply { this.text = text }
+        val t = TextView(this).apply { this.text = line; textSize = 16f; typeface = Typeface.DEFAULT_BOLD; setTextColor(LIGHT) }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(BG)
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            addView(t)
+            addView(View(context), LinearLayout.LayoutParams(1, dp(10)))
+            addView(v)
+        }
+        val w = 1080
+        col.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        col.layout(0, 0, w, col.measuredHeight)
+        val bmp = android.graphics.Bitmap.createBitmap(w, col.measuredHeight, android.graphics.Bitmap.Config.ARGB_8888)
+        col.draw(android.graphics.Canvas(bmp))
+        File(getExternalFilesDir(null), "$name.png").outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        Log.i(TAG, "snap $name.png")
     }
 
     private fun row(vararg vs: View) = LinearLayout(this).apply {
@@ -133,26 +180,17 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(MUTED)
         }
-        actions = listOf(pick, rec) + spkButtons.map { it.first }
+        enButtons = listOf(button("Off", SURFACE, CREAM) to false, button("On", SURFACE, CREAM) to true)
+        val enLabel = TextView(this).apply {
+            text = "English words"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(MUTED)
+        }
+        actions = listOf(pick, rec) + spkButtons.map { it.first } + enButtons.map { it.first }
         status = TextView(this).apply { textSize = 14f; setTextColor(MUTED) }
         timing = TextView(this).apply { textSize = 16f; typeface = Typeface.DEFAULT_BOLD; setTextColor(LIGHT) }
-        // Arabic, right to left: the paragraph starts at the right, in the system's Arabic font
-        out = TextView(this).apply {
-            textSize = 22f
-            setTextColor(CREAM)
-            setHintTextColor(FAINT)
-            setLineSpacing(0f, 1.3f)
-            setTextIsSelectable(true)
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            textDirection = View.TEXT_DIRECTION_RTL
-            textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-            gravity = Gravity.START or Gravity.TOP
-            textLocale = java.util.Locale("ar")
-            background = box(SURFACE, LINE)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            minHeight = dp(160)
-            hint = "يظهر النص هنا."
-        }
+        out = textView()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(28))
@@ -162,7 +200,9 @@ class MainActivity : Activity() {
             addView(subAr); gap(20)
             addView(row(pick, rec)); gap(14)
             addView(spkLabel); gap(6)
-            addView(row(*spkButtons.map { it.first }.toTypedArray())); gap(16)
+            addView(row(*spkButtons.map { it.first }.toTypedArray())); gap(14)
+            addView(enLabel); gap(6)
+            addView(row(*enButtons.map { it.first }.toTypedArray(), View(context), View(context))); gap(16)
             addView(status); gap(4)
             addView(timing); gap(10)
             addView(out); gap(12)
@@ -190,6 +230,7 @@ class MainActivity : Activity() {
             } else record()
         }
         spkButtons.forEach { (b, n) -> b.setOnClickListener { setSpeakers(n) } }
+        enButtons.forEach { (b, on) -> b.setOnClickListener { setEnglish(on) } }
         copy.setOnClickListener {
             val t = out.text?.toString().orEmpty()
             if (t.isNotEmpty()) {
@@ -199,6 +240,7 @@ class MainActivity : Activity() {
             }
         }
         paintSpeakers()
+        paintEnglish()
         status.text = if (File(modelDir, "ar.tzf").canRead()) "Ready. ${TinyDam.version()}"
         else "No model yet. Push it to $modelDir (see android/README.md)."
         handleDebug(intent)
@@ -209,14 +251,17 @@ class MainActivity : Activity() {
         handleDebug(i)
     }
 
-    /** `--es wav <path> [--es speakers auto|N|off]`: transcribe that file, log the result. */
+    /** `--es wav <path> [--es speakers auto|N|off] [--es english on|off]`: transcribe that file, log the result. */
     private fun handleDebug(i: Intent?) {
         val path = i?.getStringExtra("wav") ?: return
         i.getStringExtra("speakers")?.let {
             speakers = if (it == "auto") TinyDam.SPEAKERS_AUTO else it.toIntOrNull()?.takeIf { n -> n in 1..12 }
                 ?: TinyDam.SPEAKERS_OFF
         }
+        i.getStringExtra("english")?.let { english = it == "on" }
+        snap = i.getStringExtra("snap")
         paintSpeakers()
+        paintEnglish()
         work("reading $path") { decode(File(path).readBytes(), Uri.fromFile(File(path))) }
     }
 
@@ -225,6 +270,21 @@ class MainActivity : Activity() {
         speakers = n
         paintSpeakers()
         last?.let { pr -> work("writing it again") { pr } }
+    }
+
+    private fun setEnglish(on: Boolean) {
+        if (on == english) return
+        english = on
+        paintEnglish()
+        last?.let { pr -> work("writing it again") { pr } }
+    }
+
+    private fun paintEnglish() {
+        enButtons.forEach { (b, v) ->
+            val on = v == english
+            b.background = box(if (on) CREAM else SURFACE, if (on) CREAM else LINE)
+            b.setTextColor(if (on) INK else CREAM)
+        }
     }
 
     private fun paintSpeakers() {
@@ -380,6 +440,7 @@ class MainActivity : Activity() {
         actions.forEach { it.isEnabled = false }
         show(what)
         val spk = speakers
+        val en = english
         bg.execute {
             var text = ""
             var shown: CharSequence = ""
@@ -404,13 +465,24 @@ class MainActivity : Activity() {
                     spkLoaded = true
                     Log.i(TAG, "speaker model load ${(System.nanoTime() - t0) / 1_000_000} ms")
                 }
+                if (en && !enLoaded) {
+                    if (!enModel.canRead()) error("no English model: push $EN_MODEL to $modelDir (android/README.md)")
+                    show("loading the English model")
+                    val t0 = System.nanoTime()
+                    a.loadEnglish(enModel.path)
+                    enLoaded = true
+                    Log.i(TAG, "english model load ${(System.nanoTime() - t0) / 1_000_000} ms")
+                }
+                if (enLoaded) a.setEnglish(en)
                 show(if (spk == TinyDam.SPEAKERS_OFF) "transcribing" else "transcribing, then the speakers")
                 val r = a.transcribe(pcm, rate, spk)
                 val secs = pcm.size.toDouble() / rate
                 text = r.text
                 shown = text
                 line = "%.0f s of audio in %.1f s".format(secs, r.millis / 1000.0)
-                Log.i(TAG, "audio=%.2fs ms=%d rtf=%.3f".format(secs, r.millis, r.millis / 1000.0 / secs))
+                if (en) line += ", English words %.1f s".format(r.englishMillis / 1000.0)
+                Log.i(TAG, "audio=%.2fs ms=%d rtf=%.3f english=%s en_ms=%d".format(
+                    secs, r.millis, r.millis / 1000.0 / secs, if (en) "on" else "off", r.englishMillis))
                 if (spk != TinyDam.SPEAKERS_OFF && r.words.isNotEmpty()) {
                     val ts = turns(r.words)
                     text = plain(ts)
@@ -426,6 +498,7 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 if (err == null) {
+                    snap?.let { snapshot(shown, line, it); snap = null }
                     out.text = shown
                     if (text.isBlank()) out.hint = "No speech heard."
                     timing.text = line
@@ -459,6 +532,7 @@ class MainActivity : Activity() {
         const val PICK = 1
         const val MIC = 2
         const val SPK_MODEL = "campplus-16k-common-advanced.campp16"
+        const val EN_MODEL = "en-es-it-pt.tzf"
         // the page's colours (site/app.css)
         val BG = Color.rgb(0x07, 0x05, 0x0C)
         val SURFACE = Color.rgb(0x12, 0x10, 0x16)
