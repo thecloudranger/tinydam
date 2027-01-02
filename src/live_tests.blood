@@ -1,0 +1,200 @@
+// Live mode on a real recording, on the CPU, against file transcription of the same audio. Recordings are not in
+// git: TINYDAM_LIVE_WAV names a 16 kHz mono WAV of Arabic speech (at least 20 s, speech from the start), with
+// models/ar.tzf and models/silero_vad.onnx. Without it these tests pass at once. `make test-live` runs them.
+
+/// Live's final words may differ from file transcription's in at most this share of the file's words.
+/// Live cuts the speech into sentences where file mode cuts it at its own pieces, and decodes each with at most 4 s
+/// of left context, so a word near a cut can come out differently, and a spelling variant counts as a word; a lost
+/// or doubled sentence costs far more.
+const MAX_DIFF: f64 = 0.2
+
+priv struct Setup {
+    m: dam.asr.Model
+    v: dam.vad.Vad
+    k: u64
+    x: Vec<f32>
+}
+
+priv fn setup() -> Option<Setup> needs { std.sys.Env, std.sys.Fs, dam.gpu.Metal, dam.q8.Kern } fails { std.sys.IoError } {
+    let .Some(wav) = std.sys.Env.var("TINYDAM_LIVE_WAV") else {
+        return .None
+    }
+    let wb = std.sys.Fs.read(wav)?
+    let x = dam.wav.decode(wb) catch {
+        dam.wav.BadWav { .. } => {
+            assert false
+            return .None
+        }
+    }
+    let mb = std.sys.Fs.read("models/ar.tzf")?
+    let m = dam.asr.load_with(move mb, true, false, true) catch {
+        dam.tzf.BadModel { .. } => {
+            assert false
+            return .None
+        }
+    }
+    let vb = std.sys.Fs.read("models/silero_vad.onnx")?
+    let v = dam.vad.load(vb) catch {
+        dam.onnx.BadOnnx { .. } => {
+            assert false
+            return .None
+        }
+    }
+    let k = m.lang("ar") catch {
+        dam.asr.BadLang { .. } => 0
+    }
+    .Some(Setup { m, v, k, x })
+}
+
+/// The final words of live mode (the decoding schedule held, as `live --sim`), pushed 0.32 s at a time.
+priv fn live_words(s: Setup, x: [f32]) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    let ses = dam.live.new(s.m, s.k, false, true, false)
+    let out: Vec<dam.file.Word> = []
+    let at: u64 = 0
+    let done = false
+    while !done {
+        done = at >= x.len()
+        let evs = if done { ses.finish(s.m, s.v) } else { ses.push(s.m, s.v, x[at..std.num.min(at + 5120, x.len())]) }
+        for e in evs {
+            if e.commit {
+                for w in e.open {
+                    out.push(w.clone())
+                }
+            }
+        }
+        at += 5120
+    }
+    ses.close()
+    out
+}
+
+priv fn file_words(s: Setup, x: [f32]) -> Vec<dam.file.Word> needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks, std.sys.Stdio } {
+    let tm = dam.asr.Times.new()
+    let opts = dam.asr.GpuOpts { batch: 1, mma: true, direct: true, start: 0, trace: false, chains: 0, cpu_lanes: 0, cpu_share: 15, feed: 0 }
+    let vf = s.m.speech_flags(x, s.v, mut tm)
+    s.m.transcribe_flags(x, s.k, vf, false, opts, mut tm)
+}
+
+priv fn norms(ws: [dam.file.Word]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in ws {
+        let n = dam.text.norm(w.text)
+        if !n.is_empty() {
+            out.push(n)
+        }
+    }
+    out
+}
+
+/// Word edit distance.
+priv fn dist(a: [str], b: [str]) -> u64 {
+    let d: Vec<u64> = []
+    for j in 0..b.len() + 1 {
+        d.push(j)
+    }
+    for i in 0..a.len() {
+        let p = d.clone()
+        d[0] = i + 1
+        for j in 0..b.len() {
+            let sub = p[j] + if a[i] == b[j] { 0 } else { 1 }
+            d[j + 1] = std.num.min(std.num.min(p[j + 1] + 1, d[j] + 1), sub)
+        }
+    }
+    d[b.len()]
+}
+
+priv fn cut(x: [f32], a: f64, b: f64) -> Vec<f32> {
+    let i = std.num.min(std.num.max(std.f64.round(a * 16000.0).to_i64(), 0).to_u64(), x.len())
+    let j = std.num.min(std.num.max(std.f64.round(b * 16000.0).to_i64(), 0).to_u64(), x.len())
+    x[i..j].to_vec()
+}
+
+test "word distance" {
+    assert dist(["a", "b", "c"], ["a", "c"]) == 1
+    assert dist(["a", "b"], ["a", "b"]) == 0
+    assert dist([], ["x", "y"]) == 2
+}
+
+test "live's final text nearly equals file transcription's" {
+    provide { std.sys.Host } {
+        provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+            provide { std.tasks.PoolTasks } {
+                let .Some(s) = setup()? else {
+                    return
+                }
+                let f = norms(file_words(s, s.x))
+                let l = norms(live_words(s, s.x))
+                let d = dist(f, l)
+                assert !f.is_empty()
+                assert d.to_f64() <= MAX_DIFF * f.len().to_f64()
+            }
+        }
+    }
+}
+
+test "speech from sample 0 keeps its first word (as file transcription writes it)" {
+    provide { std.sys.Host } {
+        provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+            provide { std.tasks.PoolTasks } {
+                let .Some(s) = setup()? else {
+                    return
+                }
+                let fw = file_words(s, s.x)
+                // a word 2 s or more in, at least 0.1 s after the word before it: the audio cut where it starts, so
+                // speech comes at sample 0
+                let checked: u64 = 0
+                for i in 1..fw.len() {
+                    if checked == 3 {
+                        break
+                    }
+                    let a = fw[i].start.to_f64()
+                    if a < 2.0 || a - fw[i - 1].end.to_f64() < 0.1 || a + 8.0 > s.x.len().to_f64() / 16000.0 {
+                        continue
+                    }
+                    // the first word file transcription writes on the same audio
+                    let x = cut(s.x, a, a + 8.0)
+                    let want = norms(file_words(s, x))
+                    let got = norms(live_words(s, x))
+                    assert !got.is_empty() && !want.is_empty()
+                    // live may write a word for the end of the one before the cut (so did live before the pre-roll)
+                    assert got[0] == want[0] || (got.len() > 1 && got[1] == want[0])
+                    checked += 1
+                }
+                assert checked > 0
+            }
+        }
+    }
+}
+
+test "a sentence end at the end of the audio is not written twice" {
+    provide { std.sys.Host } {
+        provide { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal } {
+            provide { std.tasks.PoolTasks } {
+                let .Some(s) = setup()? else {
+                    return
+                }
+                let fw = file_words(s, s.x)
+                let li = s.m.langs[s.k].clone()
+                // the audio up to just after each word that ends a sentence
+                let checked: u64 = 0
+                for i in 0..fw.len() {
+                    let b = fw[i].end.to_f64()
+                    if b < 4.0 || !dam.text.is_end(fw[i].text, li) {
+                        continue
+                    }
+                    let x = cut(s.x, std.f64.max(b - 8.0, 0.0), b + 0.15)
+                    let got = norms(live_words(s, x))
+                    let want = norms(file_words(s, x))
+                    let n = got.len()
+                    if n >= 2 && got[n - 1] == got[n - 2] {
+                        // a repeat only where file transcription hears it too
+                        let k = want.len()
+                        assert k >= 2 && want[k - 1] == want[k - 2]
+                    }
+                    checked += 1
+                }
+                assert checked > 0
+            }
+        }
+    }
+}

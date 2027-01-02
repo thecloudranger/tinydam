@@ -1,6 +1,6 @@
 /// Live recognition (port of session.rs `Session`): one streaming pass over all the audio gives the live text; the
 /// open region (after the last frozen sentence) is decoded again with full context at every short pause and every
-/// 0.32 s of new audio, with left context before it. Speech and silence: Silero VAD. A sentence ends after 1.6 s of
+/// 0.32 s of new audio (on the CPU: less often, see BUDGET), with left context before it. Speech and silence: Silero VAD. A sentence ends after 1.6 s of
 /// silence (3 s with the end-of-turn head), when the end-of-turn head says the speaker has finished (asked at 0.24 s
 /// of silence and, after a "no", again at 0.48 s), or when the full pass writes . ? ! and the next sentence has
 /// already started; `finish` freezes everything (the head closing the last sentence).
@@ -21,6 +21,9 @@ const ONSET: u64 = 5
 const HEARD: u64 = 10
 /// Audio a full pass must have heard after a sentence end it writes before that sentence is frozen (s).
 const SURE: f64 = 1.5
+/// On the CPU a full pass waits for new audio of at least 1/BUDGET of what it will decode, so the full passes decode
+/// at most about BUDGET times the audio (the GPU decodes again every REFRESH: a pass there costs little).
+const BUDGET: i64 = 6
 /// Decoded length that forces a cut at the longest pause (20 s).
 const CAP: i64 = 320000
 /// Frames of silence that end a sentence without the end-of-turn head (1.6 s), and with it (3 s).
@@ -29,6 +32,14 @@ const END_QUIET_HEAD: i64 = 75
 /// Silence the end-of-turn head is asked after (0.24 s), and the turn it hears (at most 30 s).
 const PAD: i64 = 6
 const EOU_WIN: i64 = 480000
+/// Frames of silence (0.6 s) the session hears before the first sample, so that speech from sample 0 is heard as
+/// after a pause; times out are of the audio as given.
+const PRE: i64 = 15
+/// Peak-to-peak level of the pre-roll's noise (about -80 dB of full scale).
+const PRE_LEVEL: f32 = 0.0003f32
+/// A word of a full pass that repeats one of the last frozen words and starts less than this after its end (s) is
+/// that word again (its left context timed a little later), not a new one.
+const AGAIN: f64 = 0.3
 
 /// What changed: frozen words (`commit`), or the open words and the stream's live tail after them. `at`: the audio
 /// heard when it happened (s).
@@ -90,10 +101,18 @@ pub struct Session {
     full_ns: u64
     stream_ns: u64
     fulls: u64
+    /// time spent (ns) in the end-of-turn head and the VAD, head passes made, and the audio the full passes encoded
+    /// (samples)
+    eou_ns: u64
+    vad_ns: u64
+    eous: u64
+    enc_total: i64
     tm: dam.asr.Times
     /// the end-of-turn head said "finished" at 0.24 s of this pause; said "goes on" ("..." shown on the last word)
     eou: bool
     unfinished: bool
+    /// the pre-roll has been heard
+    pre: bool
 }
 
 pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) -> Session needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
@@ -145,9 +164,14 @@ pub fn new(m: dam.asr.Model, lang: u64, gpu: bool, sim: bool, partials: bool) ->
         full_ns: 0,
         stream_ns: 0,
         fulls: 0,
+        eou_ns: 0,
+        vad_ns: 0,
+        eous: 0,
+        enc_total: 0,
         tm: dam.asr.Times.new(),
         eou: false,
         unfinished: false,
+        pre: false,
     }
 }
 
@@ -184,8 +208,48 @@ priv fn Session.now(s: Session) -> f64 needs { dam.q8.Kern } {
     (std.perf.now_ns() - s.t_start).to_f64() / 1e9
 }
 
+/// The events, on the clock of the audio as given (without the pre-roll).
 priv fn Session.take_events(mut s: Session) -> Vec<Event> {
-    std.mem.take(mut s.ev)
+    let evs = std.mem.take(mut s.ev)
+    let sh = (PRE * FR).to_f64() / SR.to_f64()
+    for i in 0..evs.len() {
+        evs[i].at = std.f64.max(evs[i].at - sh, 0.0)
+        for q in 0..evs[i].open.len() {
+            evs[i].open[q].start = std.f64.max(evs[i].open[q].start.to_f64() - sh, 0.0).to_f32()
+            evs[i].open[q].end = std.f64.max(evs[i].open[q].end.to_f64() - sh, 0.0).to_f32()
+        }
+        for q in 0..evs[i].tail.len() {
+            evs[i].tail[q].start = std.f64.max(evs[i].tail[q].start.to_f64() - sh, 0.0).to_f32()
+            evs[i].tail[q].end = std.f64.max(evs[i].tail[q].end.to_f64() - sh, 0.0).to_f32()
+        }
+    }
+    evs
+}
+
+/// The pre-roll: PRE frames of noise from a fixed seed (a 64-bit LCG), PRE_LEVEL peak to peak.
+@overflow(wrap)
+priv fn pre_noise() -> Vec<f32> {
+    let r: u64 = 12345
+    let z: Vec<f32> = Vec.filled((PRE * FR).to_u64(), 0.0f32)
+    for i in 0..z.len() {
+        r = r * 6364136223846793005 + 1442695040888963407
+        z[i] = ((r >> 40).to_f64() / 16777216.0 - 0.5).to_f32() * PRE_LEVEL
+    }
+    z
+}
+
+/// PRE frames of quiet, once, before the first audio.
+priv fn Session.preroll(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) needs { dam.q8.Kern, dam.num.Libm, dam.gpu.Metal, std.tasks.Tasks } {
+    if s.pre {
+        return
+    }
+    s.pre = true
+    // very quiet noise, the same every time (exact zeros give the model log-mel values no recording has)
+    let z = pre_noise()
+    let fr = FR.to_u64()
+    for i in 0..PRE.to_u64() {
+        s.frame(m, v, z[i * fr..(i + 1) * fr])
+    }
 }
 
 /// Feed 16 kHz audio (any length); what changed.
@@ -193,6 +257,7 @@ pub fn Session.push(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, x: [f32]) 
     if s.finished {
         return []
     }
+    s.preroll(m, v)
     for a in x {
         s.pending.push(a)
     }
@@ -215,6 +280,7 @@ pub fn Session.finish(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad) -> Vec<E
     if s.finished {
         return []
     }
+    s.preroll(m, v)
     if !s.pending.is_empty() {
         let rest = std.mem.take(mut s.pending)
         s.frame(m, v, rest)
@@ -243,7 +309,11 @@ priv fn Session.eou_p(mut s: Session, m: dam.asr.Model, pad: i64) -> f32 needs {
     for _ in 0..(pad * FR).to_u64() {
         x.push(0.0f32)
     }
-    m.eou(mut s.run[0], x, s.lang, s.gpu, mut s.tm)
+    let w0 = std.perf.now_ns()
+    let p = m.eou(mut s.run[0], x, s.lang, s.gpu, mut s.tm)
+    s.eou_ns += std.perf.now_ns() - w0
+    s.eous += 1
+    p
 }
 
 /// End of audio with the last sentence open (session.rs `close_last`): if it ends with no mark or a plain full stop,
@@ -422,6 +492,47 @@ priv fn Session.display(mut s: Session, m: dam.asr.Model) {
     }
 }
 
+/// How many of the first words of `ws` are the last words in `last` (end, normalised text) again: the same text, in
+/// order, each starting less than AGAIN after the end of the last of them.
+priv fn again_lead(ws: [dam.text.W], last: [(f64, str)]) -> u64 {
+    if last.is_empty() {
+        return 0
+    }
+    let (te, _) = last[last.len() - 1]
+    let k: u64 = 0
+    let j: u64 = 0
+    while k < ws.len() && ws[k].t < te + AGAIN {
+        let nt = dam.text.norm(ws[k].w)
+        let found: Option<u64> = .None
+        for q in j..last.len() {
+            let (_, w) = last[q]
+            if w == nt {
+                found = .Some(q)
+                break
+            }
+        }
+        let .Some(q) = found else {
+            break
+        }
+        j = q + 1
+        k += 1
+    }
+    k
+}
+
+priv fn word_at(t: f64, te: f64, x: str) -> dam.text.W {
+    dam.text.W { w: x.clone(), t, te, tw: 0.0 }
+}
+
+test "a frozen word again just after the cut is dropped; later, or another word, it stays" {
+    let last: Vec<(f64, str)> = [(4.6, dam.text.norm("كده")), (5.0, dam.text.norm("ماشي."))]
+    assert again_lead([word_at(4.9, 5.1, "ماشي."), word_at(5.3, 5.6, "طيب")], last) == 1
+    assert again_lead([word_at(4.5, 4.7, "كده"), word_at(4.8, 5.0, "ماشي"), word_at(5.3, 5.6, "طيب")], last) == 2
+    assert again_lead([word_at(5.5, 5.7, "ماشي"), word_at(5.8, 6.0, "طيب")], last) == 0
+    assert again_lead([word_at(4.9, 5.1, "طيب")], last) == 0
+    assert again_lead([word_at(4.9, 5.1, "ماشي")], []) == 0
+}
+
 priv fn near(w: dam.text.W, l: [dam.text.W]) -> bool {
     let nw = dam.text.norm(w.w)
     for o in l {
@@ -459,6 +570,7 @@ priv fn Session.redecode(mut s: Session, m: dam.asr.Model, final_pass: bool) nee
     let tk0 = m.full(mut s.run[0], x, s.lang, s.gpu, mut s.tm)
     s.full_ns += std.perf.now_ns() - w0
     s.fulls += 1
+    s.enc_total += x.len().to_i64()
     let secs = s.now() - t0
     if !s.skip_stream && x.len() >= SR.to_u64() {
         let rtf = secs / (x.len().to_f64() / SR.to_f64())
@@ -477,6 +589,13 @@ priv fn Session.redecode(mut s: Session, m: dam.asr.Model, final_pass: bool) nee
     let o0 = s.open0.to_f64() / SR.to_f64() - 0.02
     let open = all
     open.retain { w => w.t >= o0 }
+    // the last frozen word again, just after the cut
+    if prev.is_empty() {
+        let k = again_lead(open, s.last_frozen)
+        if k > 0 {
+            open = open.slice(k, open.len())
+        }
+    }
     // a full pass never takes away words that two in a row wrote; one that writes nothing keeps words heard enough
     let wrote = !open.is_empty()
     if open.len() < prev.len() {
@@ -605,10 +724,23 @@ priv fn Session.end_sentence(mut s: Session, m: dam.asr.Model) needs { dam.q8.Ke
     let o0 = s.open0.to_f64() / SR.to_f64()
     let after = if s.open.is_empty() { o0 } else { s.open[s.open.len() - 1].te + 0.04 }
     let lim = p0.to_f64() / SR.to_f64() + 0.5
+    let more: Vec<dam.text.W> = []
     for w in move s.stream_words(m) {
         if w.t >= after && w.t >= o0 && w.t < lim {
-            s.open.push(w)
+            more.push(w)
         }
+    }
+    // the stream's copy of the last word written (the open one, else the last frozen one) is not a new word
+    let last: Vec<(f64, str)> = []
+    if s.open.is_empty() {
+        last = s.last_frozen.clone()
+    } else {
+        let w = s.open[s.open.len() - 1]
+        last.push((w.te, dam.text.norm(w.w)))
+    }
+    let k = again_lead(more, last)
+    for w in move more.slice(k, more.len()) {
+        s.open.push(w)
     }
     s.spoke = false
     s.unfinished = false
@@ -656,11 +788,13 @@ priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32
     }
     let ck = dam.vad.CHUNK
     let at0: u64 = 0
+    let v0 = std.perf.now_ns()
     while s.vbuf.len() - at0 >= ck {
         let p = v.chunk(mut s.vst, s.vbuf[at0..at0 + ck])
         at0 += ck
         s.v_on = p > m.vad_on || (s.v_on && p > m.vad_off)
     }
+    s.vad_ns += std.perf.now_ns() - v0
     if at0 > 0 {
         s.vbuf = s.vbuf.slice(at0, s.vbuf.len())
     }
@@ -719,7 +853,8 @@ priv fn Session.frame(mut s: Session, m: dam.asr.Model, v: dam.vad.Vad, fr: [f32
             }
         }
     }
-    if s.full_dirty && !onset && (s.pos - s.full_at).to_f64() >= s.gap && (s.quiet >= PAUSE || s.pos - s.full_at >= REFRESH) {
+    let due = s.gpu || (s.pos - s.full_at) * BUDGET >= s.pos - imax(s.aud0, s.open0 - s.ctx_len)
+    if s.full_dirty && !onset && due && (s.pos - s.full_at).to_f64() >= s.gap && (s.quiet >= PAUSE || s.pos - s.full_at >= REFRESH) {
         s.redecode(m, false)
     }
     s.display(m)
