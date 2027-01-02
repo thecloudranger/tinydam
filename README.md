@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://thecloudranger.github.io/tinydam/">Try it in your browser</a> ·
+  <a href="https://huggingface.co/pandanlabs/tinydam">Hugging Face</a> ·
   <a href="#install">Install</a> ·
   <a href="#use">Use</a> ·
   <a href="#arabic-and-english-in-one-recording">Arabic + English</a> ·
